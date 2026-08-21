@@ -5,19 +5,6 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 BAR_HEIGHT_PX = 26
 
-READOUT_BAR_STYLE_SHEET = """
-QWidget#ReadoutBar {
-    background-color: rgb(14, 16, 18);
-    border-top: 1px solid rgb(48, 52, 56);
-    border-bottom: 1px solid rgb(48, 52, 56);
-}
-QLabel {
-    color: rgb(200, 208, 214);
-    font-family: Menlo, Consolas, monospace;
-    font-size: 11px;
-}
-"""
-
 # Placeholder for a slot with nothing in it yet. An em dash rather than an empty
 # string so the bar's layout does not shift the moment real data arrives.
 EMPTY_SLOT_TEXT = "—"
@@ -36,12 +23,15 @@ class ReadoutBar(QWidget):
         self.setObjectName("ReadoutBar")
         # QWidget only honours a stylesheet background with this attribute set.
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setStyleSheet(READOUT_BAR_STYLE_SHEET)
         self.setFixedHeight(BAR_HEIGHT_PX)
 
         self._left_label = QLabel(EMPTY_SLOT_TEXT)
         self._centre_label = QLabel(EMPTY_SLOT_TEXT)
         self._right_label = QLabel(EMPTY_SLOT_TEXT)
+        for label in (self._left_label, self._centre_label, self._right_label):
+            # The theme styles by role, so the widget names what it is rather
+            # than how it looks.
+            label.setProperty("role", "readout")
         self._centre_label.setAlignment(Qt.AlignCenter)
         self._right_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
 

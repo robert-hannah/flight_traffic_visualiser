@@ -6,7 +6,7 @@ import time
 import numpy as np
 import pytest
 from PySide6.QtCore import QPoint, QPointF, Qt
-from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtGui import QMouseEvent, QPalette, QWheelEvent
 from PySide6.QtWidgets import QApplication, QDockWidget
 
 from globe_vis.app.state import AppState
@@ -23,7 +23,7 @@ from globe_vis.scene.traffic import SYMBOL_VERTEX_COUNT
 from globe_vis.scene.world import SKY_COLOUR, SPACE_COLOUR
 from globe_vis.ui.main_window import MainWindow
 from globe_vis.ui.panels.readout_bar import EMPTY_SLOT_TEXT
-from globe_vis.ui.theme import apply_base_style
+from globe_vis.ui.theme import BACKGROUND, apply_base_style
 from main import START_LATITUDE_DEG, START_LONGITUDE_DEG, build_scene, make_pose_readout
 
 # Needs a real GL surface: QtInteractor segfaults under the offscreen Qt
@@ -114,9 +114,15 @@ def drag(application, widget, start_px: QPoint, end_px: QPoint, steps: int = 4) 
     send_mouse(application, widget, QMouseEvent.Type.MouseButtonRelease, end_px, buttons=Qt.NoButton)
 
 
-def test_application_runs_on_fusion(application):
-    """Every later theming step assumes this base style."""
-    assert application.style().objectName() == "fusion"
+def test_the_application_is_themed(application):
+    """Fusion first, then a palette, then a stylesheet - in that order.
+
+    The style's name is unreadable once an application stylesheet wraps it in a
+    proxy, and PySide6 does not expose the base style, so what can be asserted is
+    that both layers of the theme actually landed.
+    """
+    assert application.styleSheet(), "no stylesheet applied"
+    assert application.palette().color(QPalette.Window).name() == BACKGROUND
 
 
 def test_shell_has_a_dock_on_each_side(window):

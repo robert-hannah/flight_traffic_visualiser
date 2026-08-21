@@ -3,20 +3,6 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QGridLayout, QLabel, QWidget
 
-TELEMETRY_STYLE_SHEET = """
-QLabel[role="field"] {
-    color: rgb(126, 134, 141);
-    font-family: Menlo, Consolas, monospace;
-    font-size: 10px;
-    letter-spacing: 1px;
-}
-QLabel[role="value"] {
-    color: rgb(225, 232, 238);
-    font-family: Menlo, Consolas, monospace;
-    font-size: 11px;
-}
-"""
-
 FIELD_COLUMN_WIDTH_PX = 86
 
 
@@ -31,7 +17,6 @@ class TelemetryView(QWidget):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setStyleSheet(TELEMETRY_STYLE_SHEET)
         self._layout = QGridLayout(self)
         self._layout.setContentsMargins(0, 2, 0, 2)
         self._layout.setHorizontalSpacing(8)

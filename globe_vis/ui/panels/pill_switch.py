@@ -5,35 +5,6 @@ from typing import Sequence
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QPushButton, QWidget
 
-# Flat, static states only - no transitions, no glow. Hover is a border change
-# rather than a fill, so the selected pill stays the only strong element.
-PILL_SWITCH_STYLE_SHEET = """
-QWidget#PillSwitch {
-    background-color: rgb(20, 23, 26);
-    border: 1px solid rgb(48, 52, 56);
-    border-radius: 4px;
-}
-QPushButton {
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 3px;
-    padding: 4px 10px;
-    color: rgb(150, 158, 165);
-    font-family: Menlo, Consolas, monospace;
-    font-size: 11px;
-    letter-spacing: 1px;
-}
-QPushButton:hover {
-    border: 1px solid rgb(70, 76, 82);
-    color: rgb(205, 212, 218);
-}
-QPushButton:checked {
-    background-color: rgb(46, 62, 78);
-    border: 1px solid rgb(90, 130, 170);
-    color: rgb(225, 235, 245);
-}
-"""
-
 
 class PillSwitch(QWidget):
     """A segmented control: one option of several, selected by clicking a pill.
@@ -50,7 +21,6 @@ class PillSwitch(QWidget):
         self.setObjectName("PillSwitch")
         # QWidget only honours a stylesheet background with this attribute set.
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setStyleSheet(PILL_SWITCH_STYLE_SHEET)
 
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(3, 3, 3, 3)

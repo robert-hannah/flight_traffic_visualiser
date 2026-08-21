@@ -3,19 +3,6 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-SIDE_PANEL_STYLE_SHEET = """
-QLabel[role="caption"] {
-    color: rgb(126, 134, 141);
-    font-family: Menlo, Consolas, monospace;
-    font-size: 10px;
-    letter-spacing: 2px;
-}
-QLabel[role="body"] {
-    color: rgb(190, 198, 205);
-    font-size: 11px;
-}
-"""
-
 
 class SidePanel(QWidget):
     """A dock's contents: captioned sections stacked from the top.
@@ -26,7 +13,6 @@ class SidePanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setStyleSheet(SIDE_PANEL_STYLE_SHEET)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(10, 10, 10, 10)
         self._layout.setSpacing(6)
