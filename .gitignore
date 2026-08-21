@@ -2,6 +2,11 @@
 __pycache__/
 *.py[codz]
 *$py.class
+.DS_Store
+.idea
+
+# Project specific
+world_map.jpg
 
 # C extensions
 *.so
