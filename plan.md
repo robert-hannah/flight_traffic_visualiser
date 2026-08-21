@@ -133,7 +133,24 @@ Both layers are driven from **one logical camera pose**. A single function takes
 (aircraft ECEF pose, camera mode, mode params) and emits camera parameters for
 each layer. Roughly 20 lines.
 
+> **CORRECTED in Step 4.** An earlier draft of this section said layer 1's
+> renderer *shares* the active camera. It cannot, for two independent reasons:
+> the layers have different world frames, so one pose is a different position
+> vector in each; and a `vtkCamera` carries a single clipping range, which is the
+> very thing the split exists to make different. Each layer gets its own
+> `vtkCamera`, both written from one derived pose in `cameras/derive.py`. The
+> projections agree because position, orientation and view angle describe the
+> same physical camera — only the coordinates differ.
+
 ### 4.2 ENU frame for layer 1
+
+> **CHANGED in Step 5: the local frame is NED, not ENU**, throughout the
+> application. Aircraft attitude is *defined* in North-East-Down — heading about
+> down, pitch about east, roll about the nose — so in NED a level northbound
+> aircraft is the identity rotation and there is nothing to reconcile at the
+> boundary. Under ENU every placement carried a fixed axis permutation whose only
+> job was to undo the mismatch. Everything below reads the same with the frame
+> renamed, **except that altitude is now negative z**.
 
 A renderer has **exactly one world frame**. You cannot give each aircraft its own
 world origin in the same layer. What you have is:
@@ -296,6 +313,11 @@ composes correctly with sibling widgets drawn on top. This is the one item here
 that is driver-dependent — **test it in Step 2, not later.** If it flickers
 during a drag, fall back to `QDockWidget` at the edges; that is an hour lost, not
 a week.
+
+> **VERIFIED in Step 2 (macOS, Metal):** a translucent `QFrame` over the
+> interactor composites cleanly with no flicker or tearing during a continuous
+> drag. Floating chrome is available if wanted. The probe panel has been removed
+> now the question is answered.
 
 ### 4.8 Sky and haze
 

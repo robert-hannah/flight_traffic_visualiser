@@ -1,422 +1,174 @@
-"""Maps-style globe camera controls with a limb-faded lat/lon graticule.
-
-Revision of globe_controls.py. Three fixes over the previous version:
-
-1. EXCLUSIVE EVENT OWNERSHIP.
-   PyVista registers its own observers on the interactor at construction, and
-   installs vtkInteractorStyleTrackballCamera. Adding our observers alongside
-   them left BOTH running: the trackball tumbled freely (hence rotation over
-   the poles, which our latitude clamp cannot prevent because the clamp is
-   never consulted) and our move handler ran off a stale drag anchor because
-   PyVista's handlers were interleaving with ours. Now the interactor is
-   stripped before wiring, and observers hang off the style object -- the
-   canonical VTK pattern -- rather than the interactor.
-
-2. EXPLICIT DRAG STATE.
-   `_is_dragging` is a plain boolean set only by button press/release. The
-   move handler returns immediately when it is False, so a dropped release
-   event degrades to "drag stops working" rather than "globe follows the
-   cursor forever".
-
-3. GRATICULE DEPTH.
-   The polygon-offset magnitude was four orders of magnitude too large, which
-   pushed far-side lines in front of the globe. Corrected to -8.0, and a
-   per-point alpha ramp now fades lines out as they approach the horizon.
-
-TRADE-OFF WORTH KNOWING
-   Stripping the interactor also removes PyVista's built-in key bindings --
-   'q' to quit, 'r' to reset camera, screenshot keys. Re-add anything you want
-   in `_wire_key_bindings`.
-"""
-
 from __future__ import annotations
 
-from dataclasses import dataclass
+import sys
+from pathlib import Path
+from typing import Callable
+
+# PySide6 must be imported before PyVista or VTK: VTK binds to whichever Qt
+# binding is already imported, and two Qt libraries in one process crash in ways
+# that look like nothing.
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
 
 import numpy as np
 import pyvista as pv
 
-# --- WGS84 defining parameters ------------------------------------------------
-WGS84_SEMI_MAJOR_AXIS_M = 6_378_137.0
-WGS84_FLATTENING = 1.0 / 298.257223563
-WGS84_ECCENTRICITY_SQ = WGS84_FLATTENING * (2.0 - WGS84_FLATTENING)
+from globe_vis.app.state import AppState
+from globe_vis.cameras.controller import GlobeCameraController
+from globe_vis.cameras.derive import CameraPose
+from globe_vis.cameras.state import CameraMode
+from globe_vis.data.ingest import ThreadedReader
+from globe_vis.data.sources import ReplayTrackSource, SyntheticTrackSource, TrackSource
+from globe_vis.geodesy.frames import NedFrame
+from globe_vis.geodesy.raycast import view_ray_geodetic
+from globe_vis.scene.layers import RenderLayers
+from globe_vis.scene.world import GlobalScene, add_global_scene
+from globe_vis.ui.main_window import MainWindow
+from globe_vis.ui.theme import apply_base_style
 
-# --- Interaction tuning -------------------------------------------------------
-MAX_CAMERA_LATITUDE_DEG = 85.0
-MIN_ALTITUDE_RADII = 1.0e-4
-MAX_ALTITUDE_RADII = 20.0
-ZOOM_STEP = 1.18
-MIN_LATITUDE_COSINE = 0.20
+WORLD_TEXTURE_PATH = Path(__file__).parent / "world_map.jpg"
+DEMO_RECORDING_PATH = Path(__file__).parent / "recordings" / "demo_traffic.jsonl"
 
-# --- Graticule appearance -----------------------------------------------------
-LIMB_FADE_WIDTH = 0.035   # in units of cos(central angle); larger = softer edge
-GRATICULE_LINE_DEPTH_OFFSET = -8.0
+# How often the main thread drains the ingest queue. Faster than the ~1 Hz data
+# rate on purpose, so frame rate is not tied to report rate.
+SOURCE_PUMP_INTERVAL_MS = 100
+
+# Camera flights are animated, so they need a frame rate rather than a data rate.
+CAMERA_TICK_INTERVAL_MS = 16
+
+START_LATITUDE_DEG = 51.5
+START_LONGITUDE_DEG = -0.12
+START_ALTITUDE_KM = 12_000.0
 
 
-def geodetic_to_ecef_radii(latitude_rad, longitude_rad, height_m=0.0):
-    """Convert geodetic coordinates to ECEF, expressed in semi-major axes.
+def format_geodetic(latitude_rad: float, longitude_rad: float) -> str:
+    """Format a position as hemisphere-suffixed degrees, e.g. '51.5000 N  0.1200 W'.
 
-    Vectorised over numpy arrays. Returns (N, 3) in scene units where 1.0 is
-    the equatorial radius.
+    Four decimal places is about 11 m, finer than the imagery and coarse enough
+    that the last digit is not permanently flickering during a drag.
     """
-    sin_latitude = np.sin(latitude_rad)
-    prime_vertical_radius = WGS84_SEMI_MAJOR_AXIS_M / np.sqrt(
-        1.0 - WGS84_ECCENTRICITY_SQ * sin_latitude**2
+    latitude_deg, longitude_deg = np.degrees(latitude_rad), np.degrees(longitude_rad)
+    return (
+        f"{abs(latitude_deg):8.4f}° {'N' if latitude_deg >= 0.0 else 'S'}   "
+        f"{abs(longitude_deg):9.4f}° {'E' if longitude_deg >= 0.0 else 'W'}"
     )
-    equatorial_projection = (prime_vertical_radius + height_m) * np.cos(latitude_rad)
-    ecef_metres = np.column_stack([
-        equatorial_projection * np.cos(longitude_rad),
-        equatorial_projection * np.sin(longitude_rad),
-        (prime_vertical_radius * (1.0 - WGS84_ECCENTRICITY_SQ) + height_m) * sin_latitude,
-    ])
-    return ecef_metres / WGS84_SEMI_MAJOR_AXIS_M
 
 
-# =============================================================================
-# Graticule
-# =============================================================================
+def make_pose_readout(window: MainWindow, controller: GlobeCameraController):
+    """Build the callback that keeps the bottom bar in step with the camera.
 
-def build_graticule(spacing_deg=15.0, points_per_line=361) -> pv.PolyData:
-    """Build lat/lon lines as one PolyData containing many polylines.
+    Lives here rather than in the UI or the camera because it is the one place
+    allowed to know about both.
 
-    One mesh rather than one actor per line: a hundred actors costs a hundred
-    draw calls per frame, which is measurable once aircraft animate on top.
+    ONLY IN THE GLOBAL VIEW
+        The readout answers "what is under the middle of the screen", which is a
+        useful question when looking down at the earth and a misleading one from
+        an aircraft: the oblique view's centre is the aircraft, not the ground
+        behind it, and the pilot's is usually sky. The focused aircraft's own
+        position is in the telemetry panel, where it is not pretending to be
+        anything else.
 
-    An 'rgba' point array is attached so per-point alpha can be rewritten each
-    frame for the limb fade without rebuilding or re-adding the mesh.
+    NOT AN AppState COMMAND
+        Camera pose changes fire on every mouse-move during a drag. Routing them
+        through the command layer's notify would repaint every listener dozens of
+        times a second, so continuous pose stays on the controller's own hook and
+        AppState carries the discrete changes.
     """
-    all_points: list[np.ndarray] = []
-    line_connectivity: list[int] = []
-    next_point_index = 0
-
-    def append_polyline(latitudes_rad, longitudes_rad):
-        nonlocal next_point_index
-        points = geodetic_to_ecef_radii(latitudes_rad, longitudes_rad)
-        count = len(points)
-        all_points.append(points)
-        # VTK polyline format: [n, i0, i1, ... i(n-1)] repeated per line.
-        line_connectivity.append(count)
-        line_connectivity.extend(range(next_point_index, next_point_index + count))
-        next_point_index += count
-
-    for longitude_deg in np.arange(-180.0, 180.0, spacing_deg):
-        latitudes = np.radians(np.linspace(-90.0, 90.0, points_per_line))
-        append_polyline(latitudes, np.full_like(latitudes, np.radians(longitude_deg)))
-
-    for latitude_deg in np.arange(-90.0 + spacing_deg, 90.0, spacing_deg):
-        longitudes = np.radians(np.linspace(-180.0, 180.0, points_per_line))
-        append_polyline(np.full_like(longitudes, np.radians(latitude_deg)), longitudes)
-
-    graticule = pv.PolyData()
-    graticule.points = np.vstack(all_points)
-    graticule.lines = np.array(line_connectivity)
-    graticule["rgba"] = np.zeros((graticule.n_points, 4), dtype=np.uint8)
-    return graticule
-
-
-class FadedGraticule:
-    """A graticule whose lines fade out as they cross the horizon.
-
-    WHY NOT JUST RELY ON DEPTH TESTING
-        Depth testing alone does hide the far side, but it cuts hard at the
-        silhouette, and near the limb the lines converge into an unreadable
-        band because you are seeing them almost edge-on. Ramping alpha to zero
-        just inside the horizon removes both problems.
-
-    THE VISIBILITY TEST
-        For a surface point with unit direction p, and a camera at distance d
-        along unit direction c, the point lies beyond the horizon exactly when
-
-            dot(p, c) < 1 / d
-
-        because 1/d is the cosine of the central angle to the tangent point.
-        Alpha ramps linearly from 0 at that threshold to 1 a little inside it.
-    """
-
-    def __init__(self, plotter, spacing_deg=15.0, base_colour=(255, 255, 255),
-                 base_alpha=0.30, line_width=1):
-        self.mesh = build_graticule(spacing_deg=spacing_deg)
-        self.base_colour = np.array(base_colour, dtype=np.uint8)
-        self.base_alpha = base_alpha
-
-        # Cached unit directions -- the fade is a single dot product against
-        # these, ~12k points for a 15 degree graticule, negligible per frame.
-        point_norms = np.linalg.norm(self.mesh.points, axis=1, keepdims=True)
-        self._unit_directions = self.mesh.points / point_norms
-
-        self.actor = plotter.add_mesh(
-            self.mesh, scalars="rgba", rgba=True, line_width=line_width,
-        )
-        mapper = self.actor.GetMapper()
-        # Shifts the lines towards the viewer in DEPTH ONLY, leaving geometry
-        # on the ellipsoid -- scale-free, unlike a radial offset which causes
-        # visible parallax at low altitude.
-        mapper.SetResolveCoincidentTopologyToPolygonOffset()
-        mapper.SetRelativeCoincidentTopologyLineOffsetParameters(
-            0.0, GRATICULE_LINE_DEPTH_OFFSET
-        )
-
-    def update_for_camera(self, camera_direction_unit, distance_from_centre):
-        """Recompute per-point alpha for the current camera pose."""
-        facing = self._unit_directions @ camera_direction_unit
-        horizon_cosine = 1.0 / distance_from_centre
-        fade = np.clip((facing - horizon_cosine) / LIMB_FADE_WIDTH, 0.0, 1.0)
-
-        rgba = np.empty((len(fade), 4), dtype=np.uint8)
-        rgba[:, :3] = self.base_colour
-        rgba[:, 3] = (fade * self.base_alpha * 255.0).astype(np.uint8)
-        self.mesh["rgba"] = rgba
-
-
-# =============================================================================
-# Camera
-# =============================================================================
-
-@dataclass
-class GlobeCameraState:
-    """Camera pose in the terms the user manipulates: lat, lon, altitude.
-
-    Parameterising this way rather than storing a position vector is what makes
-    the constraints trivial -- clamping latitude is one line, and roll cannot
-    accumulate because the up-vector is rederived from the world spin axis
-    every frame rather than integrated from mouse deltas.
-    """
-
-    latitude_deg: float = 25.0
-    longitude_deg: float = 0.0
-    altitude_radii: float = 3.0
-    vertical_fov_deg: float = 30.0
-
-    @property
-    def distance_from_centre(self) -> float:
-        return 1.0 + self.altitude_radii
-
-    def half_visible_arc_rad(self) -> float:
-        """Half the central angle of surface spanned by the viewport height.
-
-        Sine rule on the triangle (centre, camera, edge-ray surface hit):
-        theta = asin(d sin alpha) - alpha, capped at the horizon angle
-        acos(1/d) for when the edge ray misses the sphere entirely.
-
-        Dividing this by half the viewport height gives degrees of arc per
-        pixel of drag, which is what keeps the ground tracking the cursor at
-        every zoom level -- rotation when far out, panning when close in, from
-        the same code path.
-        """
-        distance = self.distance_from_centre
-        horizon_angle = np.arccos(np.clip(1.0 / distance, -1.0, 1.0))
-        half_fov = np.radians(self.vertical_fov_deg) * 0.5
-        edge_ray_offset = distance * np.sin(half_fov)
-        if edge_ray_offset >= 1.0:
-            return float(horizon_angle)
-        return float(min(np.arcsin(edge_ray_offset) - half_fov, horizon_angle))
-
-
-class GlobeCameraController:
-    """Constrained maps-style interaction, owning the interactor exclusively.
-
-    WHEN TO USE
-        Construct once after meshes are added and before `show()`. It strips
-        PyVista's interactor observers, so do not call any other PyVista camera
-        helper afterwards -- `enable_trackball_style`, `view_isometric` and
-        friends will either be overridden on the next render or fight it.
-    """
-
-    def __init__(self, plotter: pv.Plotter, graticule: FadedGraticule | None = None,
-                 state: GlobeCameraState | None = None):
-        self.plotter = plotter
-        self.graticule = graticule
-        self.state = state or GlobeCameraState()
-        self._is_dragging = False
-        self._drag_anchor_px = (0, 0)
-
-        self._take_exclusive_control()
-        self._apply_to_camera()
-
-        # Events we take over completely. Key events are deliberately absent so
-        # PyVista's own bindings ('q', screenshots, window close) keep working.
-        _OWNED_EVENTS = (
-            "LeftButtonPressEvent",
-            "LeftButtonReleaseEvent",
-            "MouseMoveEvent",
-            "MouseWheelForwardEvent",
-            "MouseWheelBackwardEvent",
-        )
-
-    def _take_exclusive_control(self):
-        """Outrank the active interactor style rather than replacing it.
-
-        WHY NOT SetInteractorStyle
-            PyVista re-installs its own style during show(), which orphans any
-            style we set beforehand along with every observer hanging off it.
-            Interactor styles register their observers at priority 0.0, so an
-            observer registered above that runs first; setting the command's
-            abort flag then stops the event propagating to the style at all.
-            This survives PyVista swapping styles at any point.
-        """
-        interactor = self.plotter.iren.interactor
-        self._observer_ids = {}
-        handlers = {
-            "LeftButtonPressEvent": self._on_button_press,
-            "LeftButtonReleaseEvent": self._on_button_release,
-            "MouseMoveEvent": self._on_mouse_move,
-            "MouseWheelForwardEvent": self._on_wheel_forward,
-            "MouseWheelBackwardEvent": self._on_wheel_backward,
-        }
-        for event_name, handler in handlers.items():
-            self._observer_ids[event_name] = interactor.AddObserver(
-                event_name, handler, 10.0  # anything above 0.0 beats the style
-            )
-
-    def _abort(self, interactor, event_name):
-        """Stop this event reaching lower-priority observers, i.e. the style.
-
-        Without this the trackball style still processes the same drag we just
-        processed, tumbling the camera freely and accumulating roll -- which is
-        why the equator ended up slanted and could not be levelled again.
-        """
-        command = interactor.GetCommand(self._observer_ids[event_name])
-        if command is not None:
-            command.SetAbortFlag(1)
-
-    # -- event handlers. `caller` is now the interactor itself. ---------------
-
-    def _on_button_press(self, caller, _event):
-        self._is_dragging = True
-        self._drag_anchor_px = caller.GetEventPosition()
-        self._abort(caller, "LeftButtonPressEvent")
-
-    def _on_button_release(self, caller, _event):
-        self._is_dragging = False
-        self._abort(caller, "LeftButtonReleaseEvent")
-
-    def _on_mouse_move(self, caller, _event):
-        # Aborted unconditionally, not just while dragging: a hovering trackball
-        # style is harmless, but aborting always keeps behaviour uniform and
-        # makes it obvious this controller owns the event.
-        self._abort(caller, "MouseMoveEvent")
-        if not self._is_dragging:
+    def update(pose: CameraPose) -> None:
+        if controller.mode is not CameraMode.GLOBAL:
+            window.bottom_bar.set_centre("")
             return
 
-        current_x, current_y = caller.GetEventPosition()
-        delta_x = current_x - self._drag_anchor_px[0]
-        delta_y = current_y - self._drag_anchor_px[1]
-        self._drag_anchor_px = (current_x, current_y)
+        view_direction = pose.focal_point_radii - pose.position_radii
+        view_direction /= np.linalg.norm(view_direction)
+        # Geodetic, which differs from the camera's own geocentric latitude by
+        # up to 21 km on the ground.
+        ground = view_ray_geodetic(pose.position_radii, view_direction)
+        window.bottom_bar.set_centre(format_geodetic(*ground) if ground else "")
 
-        _, viewport_height_px = self.plotter.window_size
-        degrees_per_pixel = (
-                np.degrees(self.state.half_visible_arc_rad()) / (viewport_height_px * 0.5)
-        )
-        latitude_cosine = max(
-            np.cos(np.radians(self.state.latitude_deg)), MIN_LATITUDE_COSINE
-        )
+    return update
 
-        self.state.longitude_deg -= delta_x * degrees_per_pixel / latitude_cosine
-        self.state.latitude_deg -= delta_y * degrees_per_pixel
 
-        self.state.longitude_deg = (self.state.longitude_deg + 180.0) % 360.0 - 180.0
-        self.state.latitude_deg = float(np.clip(
-            self.state.latitude_deg, -MAX_CAMERA_LATITUDE_DEG, MAX_CAMERA_LATITUDE_DEG
-        ))
-        self._apply_to_camera()
+def build_source_catalogue() -> dict[str, Callable[[], TrackSource]]:
+    """The feeds the source switch offers, in the order it offers them.
 
-    def _on_wheel_forward(self, caller, _event):
-        self._abort(caller, "MouseWheelForwardEvent")
-        self._zoom_by(1.0 / ZOOM_STEP)
+    Factories, not instances, so selecting a source starts it fresh. Adding a
+    live ADS-B feed later is one more entry here and nothing else - the switch,
+    the command layer and the ingest timer are all source-agnostic. Sources whose
+    backing data is missing are left out rather than offered and broken.
+    """
+    catalogue: dict[str, Callable[[], TrackSource]] = {
+        "SYNTHETIC": lambda: SyntheticTrackSource.random_fleet(
+            aircraft_count=40, seed=0,
+            centre_latitude_deg=START_LATITUDE_DEG, centre_longitude_deg=START_LONGITUDE_DEG,
+        ),
+    }
+    if DEMO_RECORDING_PATH.exists():
+        catalogue["REPLAY"] = lambda: ReplayTrackSource(DEMO_RECORDING_PATH, loop=True)
+    return catalogue
 
-    def _on_wheel_backward(self, caller, _event):
-        self._abort(caller, "MouseWheelBackwardEvent")
-        self._zoom_by(ZOOM_STEP)
 
-    def _wire_key_bindings(self, interactor):
-        """Restore the few default keys worth keeping after the strip."""
-        def on_key(caller, _event):
-            if caller.GetKeySym() in ("q", "Escape"):
-                caller.GetRenderWindow().Finalize()
-                caller.TerminateApp()
+def build_scene(plotter: pv.Plotter) -> tuple[GlobalScene, GlobeCameraController]:
+    """Populate the render view and take control of its cameras.
 
-        interactor.AddObserver("KeyPressEvent", on_key)
+    Returned objects are held by the window purely to keep them alive.
+    """
+    # Layer 1's origin starts under the opening view. It is rebased on focus
+    # change once there is something to focus on.
+    layers = RenderLayers(plotter, ned_frame=NedFrame(
+        np.radians(START_LATITUDE_DEG), np.radians(START_LONGITUDE_DEG), 0.0
+    ))
+    scene = add_global_scene(plotter, WORLD_TEXTURE_PATH, layers=layers)
+    controller = GlobeCameraController(plotter, scene=scene, layers=layers)
+    controller.fly_to(START_LATITUDE_DEG, START_LONGITUDE_DEG, START_ALTITUDE_KM)
+    return scene, controller
 
-    # -- event handlers --------------------------------------------------------
 
-    def _zoom_by(self, factor: float):
-        """Scale ALTITUDE geometrically, not distance-from-centre.
+def main() -> int:
+    """Start the Qt application. Qt owns the event loop; VTK no longer runs one."""
+    application = QApplication(sys.argv)
+    # Before any widget exists, or half the application keeps the native style.
+    apply_base_style(application)
 
-        Each notch changes height by a constant percentage, so the wheel feels
-        identical at 100,000 km and at 2 km. Scaling distance-from-centre would
-        make the last notches near the surface behave nothing like the first.
-        """
-        self.state.altitude_radii = float(np.clip(
-            self.state.altitude_radii * factor, MIN_ALTITUDE_RADII, MAX_ALTITUDE_RADII
-        ))
-        self._apply_to_camera()
+    window = MainWindow(scene_builder=build_scene)
+    scene, controller = window.scene
 
-    # -- the single point where the vtkCamera is written -----------------------
+    # Qt keeps the fractional wheel delta that VTK's own handler discards.
+    window.wheel_zoom_handler = controller.zoom_by_notches
+    controller.on_pose_changed = make_pose_readout(window, controller)
+    controller.apply_to_camera()  # populates the readouts before the first frame
 
-    def _apply_to_camera(self):
-        camera = self.plotter.camera
-        distance = self.state.distance_from_centre
+    app_state = AppState(
+        scene=scene,
+        camera_controller=controller,
+        render=window.interactor.render,
+        source_factories=build_source_catalogue(),
+        # Each source gets its own worker thread; the timer below is the only
+        # thing that touches the scene.
+        reader_factory=ThreadedReader,
+    )
+    window.bind_app_state(app_state)
+    # Clicking an aircraft focuses it; clicking empty sky lets it go.
+    controller.on_click = app_state.focus_at_screen
 
-        latitude_rad = np.radians(self.state.latitude_deg)
-        longitude_rad = np.radians(self.state.longitude_deg)
-        camera_direction_unit = np.array([
-            np.cos(latitude_rad) * np.cos(longitude_rad),
-            np.cos(latitude_rad) * np.sin(longitude_rad),
-            np.sin(latitude_rad),
-        ])
+    # Draining on the main thread is not a detail: rendering may only happen on
+    # the thread owning the GL context. Ticking faster than the ~1 Hz data rate
+    # also decouples frame rate from report rate.
+    pump_timer = QTimer(window)
+    pump_timer.timeout.connect(app_state.pump_source)
+    pump_timer.start(SOURCE_PUMP_INTERVAL_MS)
+    # Advances a flight to a newly selected aircraft. A no-op the rest of the
+    # time, which is most of it.
+    camera_timer = QTimer(window)
+    camera_timer.timeout.connect(controller.advance_flight)
+    camera_timer.start(CAMERA_TICK_INTERVAL_MS)
 
-        camera.position = tuple(distance * camera_direction_unit)
-        camera.focal_point = (0.0, 0.0, 0.0)
-        camera.view_angle = self.state.vertical_fov_deg
+    # Stop the worker before the interpreter goes away underneath it.
+    application.aboutToQuit.connect(app_state.shutdown)
 
-        # World +Z with its component along the view direction removed.
-        # Rederiving rather than integrating is what guarantees zero
-        # accumulated roll: nothing remembers a previous tilt.
-        spin_axis = np.array([0.0, 0.0, 1.0])
-        view_direction = -camera_direction_unit
-        up_vector = spin_axis - view_direction * np.dot(spin_axis, view_direction)
-        camera.up = tuple(up_vector / np.linalg.norm(up_vector))
-
-        # Clipping derived from altitude keeps the near/far ratio bounded at
-        # every zoom. VTK's own tolerance is lowered so it does not re-clamp
-        # the near plane back out to thousands of km.
-        horizon_distance = np.sqrt(max(distance**2 - 1.0, 1.0e-12))
-        near_plane = max(self.state.altitude_radii * 0.02, 1.0e-7)
-        far_plane = horizon_distance * 1.6 + 0.05
-        self.plotter.renderer.SetNearClippingPlaneTolerance(1.0e-6)
-        camera.SetClippingRange(near_plane, far_plane)
-
-        if self.graticule is not None:
-            self.graticule.update_for_camera(camera_direction_unit, distance)
-
-        if self.plotter.render_window is not None:
-            self.plotter.render()
-
-    def fly_to(self, latitude_deg, longitude_deg, altitude_km):
-        """Jump the camera to a geographic location. No interpolation yet."""
-        self.state.latitude_deg = float(np.clip(
-            latitude_deg, -MAX_CAMERA_LATITUDE_DEG, MAX_CAMERA_LATITUDE_DEG
-        ))
-        self.state.longitude_deg = longitude_deg
-        self.state.altitude_radii = float(np.clip(
-            altitude_km * 1000.0 / WGS84_SEMI_MAJOR_AXIS_M,
-            MIN_ALTITUDE_RADII, MAX_ALTITUDE_RADII,
-        ))
-        self._apply_to_camera()
+    window.show()
+    return application.exec()
 
 
 if __name__ == "__main__":
-    from build_globe import build_wgs84_globe
-
-    plotter = pv.Plotter(window_size=(1400, 900))
-    plotter.set_background("black")
-
-    globe = build_wgs84_globe()
-    texture = pv.read_texture("very_big.tif")
-    plotter.add_mesh(globe, texture=texture, smooth_shading=True, ambient=0.35)
-
-    graticule = FadedGraticule(plotter, spacing_deg=15.0, base_alpha=0.30)
-    controller = GlobeCameraController(plotter, graticule=graticule)
-    controller.fly_to(latitude_deg=51.5, longitude_deg=-0.12, altitude_km=12000.0)
-
-    plotter.show()
+    sys.exit(main())
