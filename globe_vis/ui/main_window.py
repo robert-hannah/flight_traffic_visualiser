@@ -4,22 +4,13 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (
-    QDockWidget,
-    QLabel,
-    QMainWindow,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtWidgets import QDockWidget, QMainWindow, QVBoxLayout, QWidget
 from pyvistaqt import QtInteractor
 
 from globe_vis.cameras.state import CameraMode
-from globe_vis.ui.panels.pill_switch import PillSwitch
 from globe_vis.ui.panels.readout_bar import EMPTY_SLOT_TEXT, ReadoutBar
-from globe_vis.ui.panels.side_panel import SidePanel
-from globe_vis.ui.panels.telemetry_view import TelemetryView
-
-from globe_vis.app.telemetry import telemetry_rows
+from globe_vis.ui.panels.telemetry_panel import TelemetryPanel
+from globe_vis.ui.panels.traffic_panel import TrafficPanel
 
 if TYPE_CHECKING:
     from globe_vis.app.state import AppState
@@ -94,20 +85,12 @@ class MainWindow(QMainWindow):
         self.scene = scene_builder(self.interactor)
 
     def _build_docks(self) -> None:
-        """Build the two side panels and their contents."""
-        self.traffic_panel = SidePanel(self)
-        self.traffic_panel.add_placeholder("Aircraft list lands with the panels step.")
+        """Put a panel in each dock. Each panel owns its own contents, so this
+        stays a layout decision rather than a list of every widget."""
+        self.traffic_panel = TrafficPanel(self)
         self._add_dock("TRAFFIC", Qt.LeftDockWidgetArea, self.traffic_panel)
 
-        # Options are filled in from the command layer once it is bound, so the
-        # widget never carries its own idea of which sources exist.
-        self.source_switch = PillSwitch(parent=self)
-        self.view_switch = PillSwitch(parent=self)
-        self.telemetry_panel = SidePanel(self)
-        self.telemetry_panel.add_section("VIEW", self.view_switch)
-        self.telemetry_panel.add_section("SOURCE", self.source_switch)
-        self.telemetry_view = TelemetryView(self)
-        self.telemetry_panel.add_section("TELEMETRY", self.telemetry_view)
+        self.telemetry_panel = TelemetryPanel(self)
         self._add_dock("TELEMETRY", Qt.RightDockWidgetArea, self.telemetry_panel)
 
     def _add_dock(self, title: str, area: Qt.DockWidgetArea, content: QWidget) -> None:
@@ -143,11 +126,13 @@ class MainWindow(QMainWindow):
         self._app_state = app_state
         app_state.add_listener(self._on_app_state_changed)
 
-        self.source_switch.set_options(app_state.available_source_names)
-        self.source_switch.selection_changed.connect(app_state.set_source)
-
-        self.view_switch.set_options([mode.value for mode in CameraMode])
-        self.view_switch.selection_changed.connect(self._request_camera_mode)
+        # Panels ask; the window turns each ask into a command. Every route into
+        # the application converges here rather than in the widgets.
+        self.telemetry_panel.set_source_options(app_state.available_source_names)
+        self.telemetry_panel.source_requested.connect(app_state.set_source)
+        self.telemetry_panel.view_requested.connect(self._request_camera_mode)
+        self.traffic_panel.focus_requested.connect(app_state.set_focus)
+        self.traffic_panel.layer_toggled.connect(self._set_layer_visible)
 
         for label, key, command in (
             ("Toggle graticule", "G", app_state.toggle_graticule),
@@ -165,6 +150,17 @@ class MainWindow(QMainWindow):
 
         self._on_app_state_changed(app_state)
 
+    def _set_layer_visible(self, layer_name: str, visible: bool) -> None:
+        """Route a layer checkbox to its command."""
+        if self._app_state is None:
+            return
+        commands = {
+            "GRATICULE": self._app_state.set_graticule_visible,
+            "TRAFFIC": self._app_state.set_traffic_visible,
+            "TRAILS": self._app_state.set_trails_visible,
+        }
+        commands[layer_name](visible)
+
     def _request_camera_mode(self, mode_name: str) -> None:
         """Ask for a view, and say so in the status line if it is unavailable.
 
@@ -178,17 +174,16 @@ class MainWindow(QMainWindow):
             self._app_state.set_camera_mode(CameraMode(mode_name))
         except ValueError:
             self.bottom_bar.set_left(f"{mode_name} needs a focused aircraft")
-            self.view_switch.set_selected(self._app_state.camera_mode.value)
+            self.telemetry_panel.update_from(self._app_state)
 
     def _on_app_state_changed(self, app_state: AppState) -> None:
         """Repaint from the state. Cheap enough to redo wholesale."""
         self.top_bar.set_left(f"MODE {app_state.camera_mode.value}")
         self.top_bar.set_centre(f"TRACKS {len(app_state.tracks)}")
         self.top_bar.set_right(f"FOCUS {app_state.focus_icao or EMPTY_SLOT_TEXT}")
-        # Silent, so reflecting the state cannot echo back as a fresh command.
-        self.source_switch.set_selected(app_state.active_source_name)
-        self.view_switch.set_selected(app_state.camera_mode.value)
-        self.telemetry_view.set_rows(telemetry_rows(app_state.focus_track))
+        # Panels reflect the state silently, so nothing echoes back as a command.
+        self.traffic_panel.update_from(app_state)
+        self.telemetry_panel.update_from(app_state)
 
     def eventFilter(self, watched, event) -> bool:
         """Take the wheel from the render view so fractional deltas survive."""

@@ -243,8 +243,8 @@ def test_top_bar_reports_the_command_layer_state(window):
 def test_source_switch_offers_what_the_command_layer_offers(window):
     """The widget carries no idea of its own about which sources exist."""
     app_state = window._app_state
-    assert list(window.source_switch._buttons) == app_state.available_source_names
-    assert window.source_switch.selected() == app_state.active_source_name
+    assert list(window.telemetry_panel.source_switch._buttons) == app_state.available_source_names
+    assert window.telemetry_panel.source_switch.selected() == app_state.active_source_name
 
 
 def test_clicking_a_pill_switches_the_feed(window):
@@ -253,7 +253,7 @@ def test_clicking_a_pill_switches_the_feed(window):
     app_state.pump_source()
     assert "AAA111" in app_state.tracks
 
-    window.source_switch._buttons["BRAVO"].click()
+    window.telemetry_panel.source_switch._buttons["BRAVO"].click()
     assert app_state.active_source_name == "BRAVO"
     # The previous feed's picture goes with it.
     assert len(app_state.tracks) == 0
@@ -266,9 +266,9 @@ def test_switching_the_source_elsewhere_moves_the_pill(window):
     """State drives the widget, not the other way round."""
     app_state = window._app_state
     app_state.set_source("ALPHA")
-    assert window.source_switch.selected() == "ALPHA"
+    assert window.telemetry_panel.source_switch.selected() == "ALPHA"
     app_state.set_source("BRAVO")
-    assert window.source_switch.selected() == "BRAVO"
+    assert window.telemetry_panel.source_switch.selected() == "BRAVO"
 
 
 def test_reflecting_state_into_the_pill_does_not_echo_back(window):
@@ -277,15 +277,15 @@ def test_reflecting_state_into_the_pill_does_not_echo_back(window):
     app_state = window._app_state
     app_state.set_source("ALPHA")
     commands = []
-    window.source_switch.selection_changed.connect(commands.append)
+    window.telemetry_panel.source_switch.selection_changed.connect(commands.append)
     app_state.set_source("BRAVO")
     assert commands == []
-    window.source_switch.selection_changed.disconnect()
+    window.telemetry_panel.source_switch.selection_changed.disconnect()
 
 
 def test_only_one_pill_is_ever_selected(window):
     window._app_state.set_source("ALPHA")
-    checked = [name for name, button in window.source_switch._buttons.items()
+    checked = [name for name, button in window.telemetry_panel.source_switch._buttons.items()
                if button.isChecked()]
     assert checked == ["ALPHA"]
 
@@ -458,10 +458,10 @@ def test_attached_views_are_refused_without_a_focus(window):
     """The pill must not look selected while the view did not change."""
     app_state = window._app_state
     app_state.clear_focus()
-    window.view_switch._buttons[CameraMode.OBLIQUE.value].click()
+    window.telemetry_panel.view_switch._buttons[CameraMode.OBLIQUE.value].click()
 
     assert app_state.camera_mode is CameraMode.GLOBAL
-    assert window.view_switch.selected() == CameraMode.GLOBAL.value
+    assert window.telemetry_panel.view_switch.selected() == CameraMode.GLOBAL.value
     assert "focused aircraft" in window.bottom_bar._left_label.text()
 
 
@@ -472,7 +472,7 @@ def test_switching_to_the_oblique_view_puts_the_camera_beside_the_aircraft(windo
     app_state.pump_source()
     app_state.set_focus("AAA111")
 
-    window.view_switch._buttons[CameraMode.OBLIQUE.value].click()
+    window.telemetry_panel.view_switch._buttons[CameraMode.OBLIQUE.value].click()
     assert app_state.camera_mode is CameraMode.OBLIQUE
     assert window.top_bar._left_label.text() == "MODE OBLIQUE"
 
@@ -492,7 +492,7 @@ def test_the_pilot_view_sits_in_the_focused_aircraft(window):
     app_state = window._app_state
     _, controller = window.scene
     app_state.set_focus("AAA111")
-    window.view_switch._buttons[CameraMode.PILOT.value].click()
+    window.telemetry_panel.view_switch._buttons[CameraMode.PILOT.value].click()
 
     placement = app_state.focus_placement()
     aircraft_radii = metres_to_radii(geodetic_to_ecef_m(
@@ -811,7 +811,7 @@ def test_dragging_lets_go_of_the_track(application, clickable_window):
 
 def test_the_telemetry_panel_follows_the_focus(application, clickable_window):
     app_state = clickable_window._app_state
-    view = clickable_window.telemetry_view
+    view = clickable_window.telemetry_panel.telemetry_view
 
     app_state.clear_focus()
     assert view._value_labels["ICAO"].text() == EMPTY_VALUE
@@ -828,7 +828,7 @@ def test_the_telemetry_panel_follows_the_focus(application, clickable_window):
 def test_the_telemetry_rows_never_move(application, clickable_window):
     """Rows are built once and only their text rewritten."""
     app_state = clickable_window._app_state
-    view = clickable_window.telemetry_view
+    view = clickable_window.telemetry_panel.telemetry_view
     app_state.set_focus("AAA111")
     labels_before = list(view._value_labels)
 
@@ -942,3 +942,77 @@ def test_the_attached_views_do_not_fly(application, clickable_window):
     controller.start_flight_to(app_state.focus_placement())
     assert not controller.is_flying
     app_state.set_camera_mode(CameraMode.GLOBAL)
+
+
+def test_the_aircraft_list_shows_the_tracks(application, clickable_window):
+    app_state = clickable_window._app_state
+    table = clickable_window.traffic_panel.aircraft_list
+    assert table.rowCount() == len(app_state.tracks)
+    assert table.item(0, 0).text() in {"AAA111", "BAW123"}
+
+
+def test_clicking_a_row_focuses_that_aircraft(application, clickable_window):
+    app_state = clickable_window._app_state
+    app_state.clear_focus()
+    clickable_window.traffic_panel.aircraft_list.selectRow(0)
+    assert app_state.focus_icao == "AAA111"
+
+
+def test_focusing_on_the_map_selects_the_row(application, clickable_window):
+    """Both routes to a selection have to agree, or the panel lies about what is
+    focused."""
+    app_state = clickable_window._app_state
+    table = clickable_window.traffic_panel.aircraft_list
+    app_state.clear_focus()
+    assert table.selected_icao() is None
+
+    app_state.set_focus("AAA111")
+    assert table.selected_icao() == "AAA111"
+
+    app_state.clear_focus()
+    assert table.selected_icao() is None
+
+
+def test_reflecting_a_selection_does_not_echo_back(application, clickable_window):
+    """Otherwise the list re-issues the command it was just told about."""
+    app_state = clickable_window._app_state
+    table = clickable_window.traffic_panel.aircraft_list
+    app_state.clear_focus()
+
+    requests = []
+    table.focus_requested.connect(requests.append)
+    app_state.set_focus("AAA111")
+    assert requests == []
+    table.focus_requested.disconnect()
+
+
+def test_a_position_report_does_not_clear_the_selection(application, clickable_window):
+    """Rebuilding the table on every report would undo a click a second later."""
+    app_state = clickable_window._app_state
+    table = clickable_window.traffic_panel.aircraft_list
+    app_state.set_focus("AAA111")
+
+    app_state.pump_source()
+    assert table.selected_icao() == "AAA111"
+    assert app_state.focus_icao == "AAA111"
+
+
+def test_the_layer_checkboxes_drive_the_commands(application, clickable_window):
+    app_state = clickable_window._app_state
+    boxes = clickable_window.traffic_panel.layer_toggles._boxes
+
+    boxes["GRATICULE"].click()
+    assert app_state.graticule_visible is False
+    boxes["GRATICULE"].click()
+    assert app_state.graticule_visible is True
+
+
+def test_the_checkboxes_follow_the_keyboard(application, clickable_window):
+    """The panel and the shortcut must not disagree about what is drawn."""
+    app_state = clickable_window._app_state
+    boxes = clickable_window.traffic_panel.layer_toggles._boxes
+
+    app_state.toggle_trails()
+    assert boxes["TRAILS"].isChecked() is app_state.trails_visible
+    app_state.toggle_trails()
+    assert boxes["TRAILS"].isChecked() is True

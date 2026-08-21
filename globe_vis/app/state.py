@@ -325,6 +325,10 @@ class AppState:
         observations = self._reader.drain()
         if observations:
             self.ingest_observations(observations)
+            # Aircraft leave coverage without announcing it. Expiring them on the
+            # same tick as the data arrives keeps the picture honest without a
+            # second timer, and costs nothing when nothing has gone quiet.
+            self.drop_stale_tracks(max(item.point.time_s for item in observations))
         return observations
 
     def _stop_reader(self) -> None:
