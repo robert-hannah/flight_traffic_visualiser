@@ -9,6 +9,27 @@ non-obvious and expensive to retrofit.
 
 ---
 
+## Status — read this before the rest
+
+This is the original design document. It is **kept as the record of why things
+are the way they are, not as a description of the code today.** Section 1 in
+particular describes a starting point that no longer exists.
+
+- **Built:** steps 1–8, 10, 11 and 11a, plus click-to-select, camera flights and
+  the source switch, none of which were in the plan.
+- **Dropped:** step 9 (glTF models — the ADS-B→attitude half of it *is* built),
+  and steps 12 and 13 (haze and the atmosphere shell), after the flat sky colour
+  made a dome unnecessary.
+- **Remaining:** step 11b, the QPainter instruments, which was always optional.
+
+Where the code deliberately departs from the plan, the section here carries a
+`CORRECTED` or `CHANGED` block saying so — §4.1 on sharing a vtkCamera, §4.2 on
+NED replacing ENU, §4.7 on overlay compositing. **The single biggest one: the
+local frame is NED, not ENU, so altitude is negative z.** Anywhere below that
+says ENU, read NED.
+
+---
+
 ## 1. What exists today
 
 Two files, both working:

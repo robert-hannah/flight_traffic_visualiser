@@ -1,7 +1,10 @@
 # Globe Visualiser
 
-Commercial-airliner monitoring over a textured WGS84 globe. See `plan.md` for the
-architecture, invariants and implementation order.
+Commercial-airliner monitoring over a textured WGS84 globe.
+
+`plan.md` holds the architecture and the reasoning behind it. It is the original
+design document, kept for the *why* — start with its status block, which says
+what has since been built, dropped, or decided differently.
 
 ## Run
 
@@ -96,6 +99,22 @@ down, pitch about east, roll about the nose — so a level northbound aircraft i
 the identity rotation. The local frame is rebased **on focus change only**, and a
 rebase rotates as well as translates, so placements are stored geodetically
 (`GeodeticPlacement`) and their transforms regenerated.
+
+## Known limits
+
+Things that look like bugs and are not:
+
+- **The imagery is ~2 km/texel.** Below a few hundred km the ground goes blocky.
+  Higher-resolution local tiles are a parked decision in `plan.md` §9.
+- **The globe's silhouette is a ~20-sided polygon at the limb.** Uniform
+  refinement is the wrong fix; §9 explains what the right one would be.
+- **Aircraft are a generic narrowbody** whatever the type says. Real models were
+  dropped; the type→size-class registry is where they would slot in.
+- **Fonts are not bundled**, so an airgapped target falls back to whatever it
+  has. One constant in `ui/theme.py` and a `QFontDatabase` call once licensed
+  files are in the repo.
+- **Aircraft have no labels.** Selecting a specific callsign means the list, not
+  the map.
 
 World map sourced from:
 https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-topography-bathymetry/
