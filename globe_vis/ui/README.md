@@ -25,6 +25,12 @@ route into the application converges in one place.
 the command it was just told about and loops. Every widget here does this; copy
 it when adding one.
 
+**A widget's identity is not its caption.** `layer_toggles.LAYERS` pairs a `name`
+the command layer routes on with a `caption` the checkbox displays. Editing the
+caption to read better is safe; editing the name silently breaks the routing.
+The one exception to the pattern is `HoverCard`, which reads no state and emits
+nothing — the window pushes content into it. It is display, not a control.
+
 ## The hover card
 
 A `Qt.ToolTip` top-level window, not a child of the render view. The render view

@@ -25,7 +25,8 @@ this module stays importable without Qt.
 ## Worth knowing
 
 - **Setting a value it already holds notifies nobody**, or a repaint triggers
-  another repaint.
+  another repaint. `hover_at_screen` is the sharp case: it runs on every
+  mouse-move, and the listener repaints both panels.
 - **`pump_source` must run on the main thread.** Ingesting rebuilds meshes and
   renders; everything a worker does stops at the queue it drains.
 - **Order matters in `set_focus`**: the camera flight is planned before the

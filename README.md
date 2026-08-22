@@ -114,8 +114,8 @@ Things that look like bugs and are not:
 - **Fonts are not bundled**, so an airgapped target falls back to whatever it
   has. One constant in `ui/theme.py` and a `QFontDatabase` call once licensed
   files are in the repo.
-- **Aircraft have no labels.** Selecting a specific callsign means the list, not
-  the map.
+- **Aircraft carry no standing labels.** Hovering one names it; finding a
+  particular callsign among many still means the list, not the map.
 
 World map sourced from:
 https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-topography-bathymetry/
