@@ -1,11 +1,33 @@
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QCheckBox, QVBoxLayout, QWidget
 
-# Layer name and the key that also toggles it, so the panel and the keyboard
-# never disagree about what exists.
-LAYER_SHORTCUTS = (("GRATICULE", "G"), ("TRAFFIC", "T"), ("TRAILS", "R"))
+
+class Layer(NamedTuple):
+    """One drawable layer, as the panel needs to know it.
+
+    `name` is the identity the command layer routes on and must not be edited to
+    read better; `caption` is what the checkbox says and can say anything.
+    """
+
+    name: str
+    caption: str
+    shortcut: str
+    starts_drawn: bool
+
+
+# Every layer the panel offers, so it and the keyboard never disagree about what
+# exists. Adding one here is the whole change on this side; the window maps the
+# name to its command.
+LAYERS = (
+    Layer("GRATICULE", "GRATICULE (15°)", "G", True),
+    Layer("MINOR GRID", "MINOR GRID (1°)", "M", False),
+    Layer("TRAFFIC", "TRAFFIC", "T", True),
+    Layer("TRAILS", "TRAILS", "R", True),
+)
 
 
 class LayerToggles(QWidget):
@@ -24,14 +46,14 @@ class LayerToggles(QWidget):
         layout.setSpacing(2)
 
         self._boxes: dict[str, QCheckBox] = {}
-        for name, shortcut in LAYER_SHORTCUTS:
-            box = QCheckBox(f"{name}   ({shortcut})", self)
-            box.setChecked(True)
+        for layer in LAYERS:
+            box = QCheckBox(f"{layer.caption}   ({layer.shortcut})", self)
+            box.setChecked(layer.starts_drawn)
             box.clicked.connect(
-                lambda checked, layer=name: self.layer_toggled.emit(layer, checked)
+                lambda checked, name=layer.name: self.layer_toggled.emit(name, checked)
             )
             layout.addWidget(box)
-            self._boxes[name] = box
+            self._boxes[layer.name] = box
 
     def set_states(self, states: dict[str, bool]) -> None:
         """Reflect which layers are drawn, without emitting anything.

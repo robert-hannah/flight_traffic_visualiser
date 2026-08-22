@@ -11,6 +11,7 @@ animation wanted QML buys nothing.
 | `panels/traffic_panel.py` | Left dock: aircraft list and layer toggles |
 | `panels/telemetry_panel.py` | Right dock: view switch, source switch, telemetry |
 | `panels/side_panel.py` | Captioned-section container both docks are built from |
+| `panels/hover_card.py` | The summary that follows the cursor over the render view |
 | `panels/aircraft_list.py`, `layer_toggles.py`, `pill_switch.py`, `readout_bar.py`, `telemetry_view.py` | The individual widgets |
 
 ## The pattern every panel follows
@@ -23,6 +24,21 @@ route into the application converges in one place.
 `toggled`/`stateChanged`, and guard programmatic selection, or a widget re-issues
 the command it was just told about and loops. Every widget here does this; copy
 it when adding one.
+
+## The hover card
+
+A `Qt.ToolTip` top-level window, not a child of the render view. The render view
+is a native GL surface and ordinary child widgets are not reliably composited
+over one — it looks right on the machine it was written on and wrong elsewhere.
+Being a tool window also makes it click-through, so it never gets between the
+cursor and the aircraft under it, and it has to be hidden explicitly on close
+because it outlives its parent in the window-system sense.
+
+`eventFilter` consumes the wheel but **passes mouse moves on** — the camera
+controller drags on the same events, and swallowing them stops the view moving.
+Qt gives logical points from the top of the widget; picking wants device pixels
+from the bottom. `_device_pixels` converts. On a 1× display only the flip shows,
+which is how that stays hidden until someone runs it on a scaled screen.
 
 ## Theming
 

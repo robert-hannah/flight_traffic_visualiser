@@ -28,12 +28,19 @@ class FakeScene:
     """Records the track set it was last given, instead of building meshes."""
 
     graticule: FakeLayer = field(default_factory=FakeLayer)
+    minor_graticule: FakeLayer = field(default_factory=lambda: FakeLayer(visible=False))
     traffic: FakeLayer = field(default_factory=FakeLayer)
     trails: FakeLayer = field(default_factory=FakeLayer)
     last_icao_addresses: list[str] = field(default_factory=list)
     last_focus_icao: str | None = None
     hidden_icao_address: str | None = None
     inside_atmosphere: bool = False
+    #: What the next pick returns, so hovering and clicking can be driven without
+    #: a renderer to project through.
+    picked_icao: str | None = None
+
+    def pick_aircraft(self, x_px: float, y_px: float) -> str | None:
+        return self.picked_icao
 
     def set_tracks(self, tracks, focus_icao: str | None = None) -> None:
         self.last_icao_addresses = [track.icao_address for track in tracks]
@@ -157,6 +164,82 @@ def test_graticule_toggle_reaches_the_scene_and_renders(app_state):
     app_state.toggle_graticule()
     assert app_state.graticule_visible is True
     assert app_state._scene.graticule.visible is True
+
+
+def test_the_minor_graticule_starts_hidden_and_toggles_on_its_own(app_state):
+    """Hiding the major lines must not take the minor ones with it, or the two
+    checkboxes describe one layer between them."""
+    assert app_state.minor_graticule_visible is False
+    assert app_state._scene.minor_graticule.visible is False
+
+    app_state.toggle_minor_graticule()
+    assert app_state.minor_graticule_visible is True
+    assert app_state._scene.minor_graticule.visible is True
+
+    app_state.toggle_graticule()
+    assert app_state._scene.graticule.visible is False
+    assert app_state._scene.minor_graticule.visible is True
+
+
+# -- hover --------------------------------------------------------------------
+
+def test_hovering_an_aircraft_notes_it_without_focusing_it(app_state):
+    """Hovering asks what something is; focusing says which one the tool is about."""
+    app_state.tracks.ingest(observation("AAA111"))
+    app_state._scene.picked_icao = "AAA111"
+
+    assert app_state.hover_at_screen(100.0, 200.0) == "AAA111"
+    assert app_state.hovered_icao == "AAA111"
+    assert app_state.hovered_track.icao_address == "AAA111"
+    assert app_state.focus_icao is None
+
+
+def test_hovering_empty_sky_clears_the_hover(app_state):
+    app_state.tracks.ingest(observation("AAA111"))
+    app_state._scene.picked_icao = "AAA111"
+    app_state.hover_at_screen(100.0, 200.0)
+
+    app_state._scene.picked_icao = None
+    assert app_state.hover_at_screen(0.0, 0.0) is None
+    assert app_state.hovered_icao is None
+    assert app_state.hovered_track is None
+
+
+def test_staying_over_the_same_aircraft_notifies_nobody(app_state):
+    """This runs on every mouse-move, and the listener repaints the panels."""
+    app_state.tracks.ingest(observation("AAA111"))
+    app_state._scene.picked_icao = "AAA111"
+    notifications = []
+    app_state.add_listener(lambda _state: notifications.append(1))
+
+    app_state.hover_at_screen(100.0, 200.0)
+    assert len(notifications) == 1
+    for _ in range(20):
+        app_state.hover_at_screen(101.0, 201.0)
+    assert len(notifications) == 1
+
+    app_state._scene.picked_icao = None
+    app_state.hover_at_screen(0.0, 0.0)
+    assert len(notifications) == 2
+
+
+def test_clearing_the_hover_is_silent_when_nothing_was_hovered(app_state):
+    notifications = []
+    app_state.add_listener(lambda _state: notifications.append(1))
+    app_state.clear_hover()
+    assert notifications == []
+
+
+def test_an_aircraft_that_ages_out_stops_being_hovered(app_state):
+    """The cursor has not moved, but what it was over is gone. Leaving the address
+    behind would attribute the next aircraft's figures to the wrong callsign."""
+    app_state.tracks.ingest(observation("AAA111"))
+    app_state._scene.picked_icao = "AAA111"
+    app_state.hover_at_screen(100.0, 200.0)
+
+    assert app_state.drop_stale_tracks(now_s=10_000.0) == ["AAA111"]
+    assert app_state.hovered_icao is None
+    assert app_state.hovered_track is None
 
 
 def test_traffic_and_trails_toggle_independently(app_state):

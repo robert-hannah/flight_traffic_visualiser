@@ -8,7 +8,7 @@ import pyvista as pv
 from globe_vis.cameras.derive import ViewGeometry
 from globe_vis.scene.aircraft import AircraftActors
 from globe_vis.scene.globe import build_wgs84_globe
-from globe_vis.scene.graticule import FadedGraticule
+from globe_vis.scene.graticule import MINOR_GRATICULE_DIVISIONS, FadedGraticule
 from globe_vis.scene.layers import RenderLayers
 from globe_vis.scene.traffic import TrafficGlyphs
 from globe_vis.scene.trails import Trails
@@ -40,6 +40,8 @@ class GlobalScene:
     graticule: FadedGraticule
     traffic: TrafficGlyphs
     trails: Trails
+    #: The finer subdivision of `graticule`, a separate actor so it toggles alone.
+    minor_graticule: FadedGraticule | None = None
     aircraft: AircraftActors | None = None
     #: The globe layer's renderer, kept so a click can be projected into it.
     renderer: object | None = None
@@ -89,6 +91,8 @@ class GlobalScene:
         as geometry, and the symbols then stand down for exactly those.
         """
         self.graticule.update_for_camera(view)
+        if self.minor_graticule is not None:
+            self.minor_graticule.update_for_camera(view)
         self.trails.update_for_camera(view)
 
         suppressed: set[str] = set()
@@ -125,12 +129,23 @@ def add_global_scene(
         ambient=GLOBE_AMBIENT,
     )
     graticule = FadedGraticule(plotter, spacing_deg=graticule_spacing_deg, base_alpha=0.30)
+    # Subordinate to the major lines by alpha, and off until asked for: at global
+    # zoom its lines are ~100 km apart, well under a pixel, so they would wash the
+    # globe grey rather than tell anyone anything.
+    minor_graticule = FadedGraticule(
+        plotter,
+        spacing_deg=graticule_spacing_deg / MINOR_GRATICULE_DIVISIONS,
+        base_alpha=0.15,
+        omit_spacing_deg=graticule_spacing_deg,
+        visible=False,
+    )
     # Trails before glyphs, so a glyph is never drawn under its own trail.
     trails = Trails(plotter)
     traffic = TrafficGlyphs(plotter)
     return GlobalScene(
         globe_actor=globe_actor,
         graticule=graticule,
+        minor_graticule=minor_graticule,
         traffic=traffic,
         trails=trails,
         aircraft=AircraftActors(layers) if layers is not None else None,

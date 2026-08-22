@@ -7,6 +7,7 @@ __pycache__/
 
 # Project specific
 world_map.jpg
+TODO.md
 
 # C extensions
 *.so

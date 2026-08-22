@@ -7,7 +7,7 @@ Everything drawn. VTK and PyVista live here; **Qt does not**.
 | `world.py` | `GlobalScene` — one handle on every drawable, and `add_global_scene` |
 | `layers.py` | `RenderLayers` — the two render layers and the local frame |
 | `globe.py` | The textured WGS84 ellipsoid |
-| `graticule.py` | Lat/lon lines with the limb fade |
+| `graticule.py` | Lat/lon lines with the limb fade, major and minor |
 | `traffic.py` | Plan-view aircraft symbols, and click picking |
 | `trails.py` | Position history as one mesh of many polylines |
 | `aircraft.py` | Airframe geometry and its actors on the local layer |
@@ -35,6 +35,10 @@ terrain elevation is added and a mountain can occlude an aircraft.
   mapper. That is what makes the rule above structural rather than a convention.
 - **One mesh, many polylines** for anything line-shaped. A hundred actors is a
   hundred draw calls; per-point RGBA rewritten each frame does the fading.
+- **The minor graticule is a second mesh, not a denser first one.** It omits the
+  lines the major one already draws, so either toggles without touching the other
+  and no line is drawn twice. Both skip their alpha pass while hidden — at one
+  degree that is ~182k points not rewritten per mouse-move.
 - **Rebuild wholesale on data, recolour on camera.** Data arrives at ~1 Hz;
   camera passes run on every mouse-move. Keep the two separate.
 - PyVista **rejects zero-length point arrays**, so "nothing to draw" is a single

@@ -17,6 +17,12 @@ FIELD_LABELS = (
     "ALTITUDE", "GROUND SPD", "TRACK", "VERT SPD", "BANK",
 )
 
+# What the hover card shows, on top of the identity in its heading. Deliberately
+# short: it sits over the map under the cursor, so anything that does not answer
+# "what is that one?" is in the way of the thing being looked at. The rest is a
+# click away in the telemetry panel.
+HOVER_FIELD_LABELS = ("TYPE", "ALTITUDE", "GROUND SPD", "TRACK")
+
 
 def _format_latitude(latitude_deg: float) -> str:
     return f"{abs(latitude_deg):.4f}° {'N' if latitude_deg >= 0.0 else 'S'}"
@@ -58,3 +64,25 @@ def telemetry_rows(track: Track | None) -> list[tuple[str, str]]:
         ("VERT SPD", f"{latest.vertical_rate_mps:+.1f} m/s"),
         ("BANK", f"{abs(bank_deg):.0f}° {bank_direction}" if abs(bank_deg) >= 0.5 else "LEVEL"),
     ]
+
+
+def hover_title(track: Track | None) -> str:
+    """What to head the hover card with: the callsign, or the ICAO address.
+
+    Never blank. An aircraft with no callsign yet is still a specific aircraft,
+    and a card with an empty heading reads as a bug rather than as missing data.
+    """
+    if track is None:
+        return EMPTY_VALUE
+    return track.callsign or track.icao_address
+
+
+def hover_summary_rows(track: Track | None) -> list[tuple[str, str]]:
+    """The few fields worth reading without clicking, in display order.
+
+    Formatted by `telemetry_rows` and then narrowed, rather than formatted again
+    here: the same quantity showing different text in the card and the panel is
+    the sort of thing nobody notices until they are comparing two aircraft.
+    """
+    formatted = dict(telemetry_rows(track))
+    return [(label, formatted[label]) for label in HOVER_FIELD_LABELS]

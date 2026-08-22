@@ -2,7 +2,14 @@ from __future__ import annotations
 
 import pytest
 
-from globe_vis.app.telemetry import EMPTY_VALUE, FIELD_LABELS, telemetry_rows
+from globe_vis.app.telemetry import (
+    EMPTY_VALUE,
+    FIELD_LABELS,
+    HOVER_FIELD_LABELS,
+    hover_summary_rows,
+    hover_title,
+    telemetry_rows,
+)
 from globe_vis.data.track import TrackObservation, TrackPoint, TrackStore
 
 
@@ -105,6 +112,40 @@ def test_a_single_report_is_enough_to_show_a_position():
     rows = telemetry_rows(track_with(cruise_point()))
     assert value_for(rows, "LATITUDE") == "51.5000° N"
     assert value_for(rows, "BANK") == "LEVEL"
+
+
+# -- the hover card's subset --------------------------------------------------
+
+def test_the_hover_card_shows_the_same_text_as_the_panel():
+    """Two readouts disagreeing about one quantity is the sort of thing nobody
+    notices until they are comparing aircraft."""
+    track = track_with(cruise_point())
+    panel = dict(telemetry_rows(track))
+
+    for label, value in hover_summary_rows(track):
+        assert value == panel[label]
+
+
+def test_the_hover_card_shows_only_the_identifying_fields():
+    rows = hover_summary_rows(track_with(cruise_point()))
+    assert [label for label, _ in rows] == list(HOVER_FIELD_LABELS)
+
+
+def test_the_hover_card_is_headed_by_the_callsign():
+    assert hover_title(track_with(cruise_point())) == "BAW123"
+
+
+def test_an_aircraft_with_no_callsign_is_headed_by_its_address():
+    """Never blank: an unnamed aircraft is still a specific aircraft, and an empty
+    heading reads as a bug rather than as missing data."""
+    assert hover_title(track_with(cruise_point(), callsign="")) == "ABC123"
+
+
+def test_hover_rows_survive_a_track_that_has_gone():
+    """The hovered aircraft can age out between the pick and the repaint."""
+    rows = hover_summary_rows(None)
+    assert [value for _, value in rows] == [EMPTY_VALUE] * len(HOVER_FIELD_LABELS)
+    assert hover_title(None) == EMPTY_VALUE
 
 
 def test_formatting_needs_no_vtk_or_qt():

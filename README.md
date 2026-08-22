@@ -9,10 +9,11 @@ what has since been built, dropped, or decided differently.
 ## Run
 
 ```bash
-venv/bin/python main.py     # click an aircraft to focus and track it, sky to let go
+venv/bin/python main.py     # hover an aircraft for a summary, click to focus and track it
+                            # click sky to let go
                             # drag to look, wheel to zoom, Q/Esc quit
                             # 1 global · 2 oblique · 3 pilot  (2 and 3 need a focus)
-                            # G graticule · T traffic · R trails
+                            # G graticule · M minor grid · T traffic · R trails
 venv/bin/pytest             # unit tests, no display needed
 venv/bin/pytest -m gui      # shell tests, opens a real window (needs a GL context)
 ```

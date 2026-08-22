@@ -1012,13 +1012,137 @@ def test_the_layer_checkboxes_drive_the_commands(application, clickable_window):
     boxes["GRATICULE"].click()
     assert app_state.graticule_visible is True
 
+    boxes["MINOR GRID"].click()
+    assert app_state.minor_graticule_visible is True
+    boxes["MINOR GRID"].click()
+    assert app_state.minor_graticule_visible is False
+
+
+def test_the_minor_graticule_starts_hidden_and_the_m_key_shows_it(application, clickable_window):
+    """It is the one layer that starts off, so the box must start unticked too."""
+    app_state = clickable_window._app_state
+    minor_graticule = clickable_window.scene[0].minor_graticule
+    box = clickable_window.traffic_panel.layer_toggles._boxes["MINOR GRID"]
+    assert box.isChecked() is False
+    assert minor_graticule.actor.GetVisibility() == 0
+
+    minor_action = next(
+        action for action in clickable_window.actions() if action.text() == "Toggle minor graticule"
+    )
+    minor_action.trigger()
+    assert app_state.minor_graticule_visible is True
+    assert minor_graticule.actor.GetVisibility() == 1
+    assert box.isChecked() is True
+
+    minor_action.trigger()
+    assert minor_graticule.actor.GetVisibility() == 0
+
 
 def test_the_checkboxes_follow_the_keyboard(application, clickable_window):
     """The panel and the shortcut must not disagree about what is drawn."""
     app_state = clickable_window._app_state
     boxes = clickable_window.traffic_panel.layer_toggles._boxes
+    # Read the starting state rather than assume it: the window is shared across
+    # this module, so anything an earlier test left behind arrives here.
+    visible_before = app_state.trails_visible
 
     app_state.toggle_trails()
     assert boxes["TRAILS"].isChecked() is app_state.trails_visible
+    assert boxes["TRAILS"].isChecked() is not visible_before
     app_state.toggle_trails()
-    assert boxes["TRAILS"].isChecked() is True
+    assert boxes["TRAILS"].isChecked() is visible_before
+
+
+# -- hovering -----------------------------------------------------------------
+
+def hover_at(application, window, x_px: float, y_px: float) -> None:
+    """Move the cursor over the render view with no button held."""
+    send_mouse(
+        application, window.interactor, QMouseEvent.Type.MouseMove,
+        QPoint(int(x_px), int(y_px)), buttons=Qt.NoButton,
+    )
+    QApplication.processEvents()
+
+
+def test_hovering_an_aircraft_shows_a_card_naming_it(application, clickable_window):
+    app_state = clickable_window._app_state
+    x_px, y_px = screen_position_of(clickable_window, "AAA111")
+
+    hover_at(application, clickable_window, x_px, y_px)
+    assert app_state.hovered_icao == "AAA111"
+    assert clickable_window.hover_card.isVisible()
+    # The stub feed carries no callsign, so the heading falls back to the address.
+    assert clickable_window.hover_card.title.text() == "AAA111"
+
+
+def test_hovering_empty_sky_hides_the_card(application, clickable_window):
+    x_px, y_px = screen_position_of(clickable_window, "AAA111")
+    hover_at(application, clickable_window, x_px, y_px)
+    assert clickable_window.hover_card.isVisible()
+
+    hover_at(application, clickable_window, 5, 5)
+    assert clickable_window._app_state.hovered_icao is None
+    assert not clickable_window.hover_card.isVisible()
+
+
+def test_hovering_does_not_focus_anything(application, clickable_window):
+    """The card answers "what is that"; the click is still what selects it."""
+    app_state = clickable_window._app_state
+    x_px, y_px = screen_position_of(clickable_window, "AAA111")
+
+    hover_at(application, clickable_window, x_px, y_px)
+    assert app_state.focus_icao is None
+
+    click_at(application, clickable_window, x_px, y_px)
+    assert app_state.focus_icao == "AAA111"
+
+
+def test_the_card_sits_beside_the_cursor_inside_the_render_view(application, clickable_window):
+    x_px, y_px = screen_position_of(clickable_window, "AAA111")
+    hover_at(application, clickable_window, x_px, y_px)
+
+    card = clickable_window.hover_card
+    bounds = clickable_window._render_view_bounds()
+    assert bounds.contains(card.geometry())
+    # Beside the cursor, not under it.
+    cursor = clickable_window.interactor.mapToGlobal(QPoint(int(x_px), int(y_px)))
+    assert not card.geometry().contains(cursor)
+
+
+def test_a_drag_puts_the_card_away(application, clickable_window):
+    """A held button is a camera gesture; a card trailing the cursor through it is
+    just something in the way."""
+    x_px, y_px = screen_position_of(clickable_window, "AAA111")
+    hover_at(application, clickable_window, x_px, y_px)
+    assert clickable_window.hover_card.isVisible()
+
+    send_mouse(
+        application, clickable_window.interactor, QMouseEvent.Type.MouseMove,
+        QPoint(int(x_px) + 30, int(y_px) + 30), buttons=Qt.LeftButton,
+    )
+    QApplication.processEvents()
+    assert clickable_window._app_state.hovered_icao is None
+    assert not clickable_window.hover_card.isVisible()
+
+
+def test_hovering_does_not_stop_the_camera_dragging(application, clickable_window):
+    """The hover filter must pass mouse moves on, or the view stops moving."""
+    _, controller = clickable_window.scene
+    longitude_before = controller.state.longitude_deg
+
+    drag(application, clickable_window.interactor, QPoint(700, 400), QPoint(800, 400))
+    assert controller.state.longitude_deg != longitude_before
+
+
+def test_the_card_keeps_up_with_new_reports(application, clickable_window):
+    """A hovered aircraft's figures have to tick along, not freeze at the moment
+    the cursor arrived."""
+    app_state = clickable_window._app_state
+    x_px, y_px = screen_position_of(clickable_window, "AAA111")
+    hover_at(application, clickable_window, x_px, y_px)
+    assert clickable_window.hover_card.isVisible()
+
+    app_state.pump_source()
+    QApplication.processEvents()
+    assert clickable_window.hover_card.isVisible()
+    assert clickable_window.hover_card.title.text() == "AAA111"

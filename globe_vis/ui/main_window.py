@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Callable
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QDockWidget, QMainWindow, QVBoxLayout, QWidget
 from pyvistaqt import QtInteractor
 
+from globe_vis.app.telemetry import hover_summary_rows, hover_title
 from globe_vis.cameras.state import CameraMode
+from globe_vis.ui.panels.hover_card import HoverCard
 from globe_vis.ui.panels.readout_bar import EMPTY_SLOT_TEXT, ReadoutBar
 from globe_vis.ui.panels.telemetry_panel import TelemetryPanel
 from globe_vis.ui.panels.traffic_panel import TrafficPanel
@@ -50,6 +52,10 @@ class MainWindow(QMainWindow):
         # camera controller, which needs the interactor this window creates.
         self._app_state: AppState | None = None
 
+        # Where the cursor last was, in global coordinates, so the card can be
+        # repositioned on a data update as well as on a mouse move.
+        self._cursor_global: QPoint | None = None
+
         self._build_central_widget(scene_builder)
         self._build_docks()
         self._wire_actions()
@@ -79,6 +85,10 @@ class MainWindow(QMainWindow):
         # handler accumulates the delta and drops the remainder once it crosses a
         # notch, which is what made trackpad zoom feel stepped.
         self.interactor.installEventFilter(self)
+
+        # Floats over the render view rather than living in the layout, so it can
+        # follow the cursor. Hidden until something is hovered.
+        self.hover_card = HoverCard(self)
 
         # Built last: the controller takes over the interactor's mouse events and
         # needs the interactor to exist first.
@@ -136,6 +146,7 @@ class MainWindow(QMainWindow):
 
         for label, key, command in (
             ("Toggle graticule", "G", app_state.toggle_graticule),
+            ("Toggle minor graticule", "M", app_state.toggle_minor_graticule),
             ("Toggle traffic", "T", app_state.toggle_traffic),
             ("Toggle trails", "R", app_state.toggle_trails),
             ("Global view", "1", lambda: self._request_camera_mode(CameraMode.GLOBAL.value)),
@@ -156,6 +167,7 @@ class MainWindow(QMainWindow):
             return
         commands = {
             "GRATICULE": self._app_state.set_graticule_visible,
+            "MINOR GRID": self._app_state.set_minor_graticule_visible,
             "TRAFFIC": self._app_state.set_traffic_visible,
             "TRAILS": self._app_state.set_trails_visible,
         }
@@ -184,14 +196,80 @@ class MainWindow(QMainWindow):
         # Panels reflect the state silently, so nothing echoes back as a command.
         self.traffic_panel.update_from(app_state)
         self.telemetry_panel.update_from(app_state)
+        # Also on data updates, so a hovered aircraft's figures keep ticking.
+        self._refresh_hover_card()
 
     def eventFilter(self, watched, event) -> bool:
-        """Take the wheel from the render view so fractional deltas survive."""
-        if (watched is self.interactor and event.type() == QEvent.Wheel
-                and self.wheel_zoom_handler is not None):
-            self.wheel_zoom_handler(self._wheel_notches(event))
-            return True
+        """Take the wheel from the render view, and watch the cursor for hovering.
+
+        Only the wheel is consumed. Mouse moves are passed on: the camera
+        controller drags on the same events, and swallowing them here would stop
+        the view moving at all.
+        """
+        if watched is self.interactor:
+            if event.type() == QEvent.Wheel and self.wheel_zoom_handler is not None:
+                self.wheel_zoom_handler(self._wheel_notches(event))
+                return True
+            if event.type() == QEvent.MouseMove:
+                self._on_cursor_moved(event)
+            elif event.type() in (QEvent.Leave, QEvent.WindowDeactivate):
+                self._end_hover()
         return super().eventFilter(watched, event)
+
+    def _on_cursor_moved(self, event) -> None:
+        """Ask what is under the cursor and keep the card beside it."""
+        if self._app_state is None:
+            return
+        # A held button is a camera gesture, not an enquiry - and a card trailing
+        # the cursor through a drag is just something in the way.
+        if event.buttons() != Qt.NoButton:
+            self._end_hover()
+            return
+
+        self._cursor_global = event.globalPosition().toPoint()
+        # Set before asking, because the answer may notify and the listener
+        # repositions the card from this.
+        self._app_state.hover_at_screen(*self._device_pixels(event.position()))
+        self._refresh_hover_card()
+
+    def _device_pixels(self, widget_position) -> tuple[float, float]:
+        """Qt widget point to the VTK display pixels picking works in.
+
+        Two conversions, both easy to miss: Qt measures logical points from the
+        top of the widget, VTK measures device pixels from the bottom. On a 1x
+        display only the flip shows up, which is how this stays hidden until
+        someone runs it on a scaled screen.
+        """
+        ratio = self.interactor.devicePixelRatioF()
+        return (
+            widget_position.x() * ratio,
+            (self.interactor.height() - widget_position.y()) * ratio,
+        )
+
+    def _end_hover(self) -> None:
+        """Forget the cursor: it left the view, or it is dragging the camera."""
+        self._cursor_global = None
+        if self._app_state is not None:
+            self._app_state.clear_hover()
+        self.hover_card.hide()
+
+    def _refresh_hover_card(self) -> None:
+        """Show, move or hide the card to match the hovered aircraft."""
+        track = self._app_state.hovered_track if self._app_state is not None else None
+        if track is None or self._cursor_global is None:
+            self.hover_card.hide()
+            return
+        self.hover_card.show_for(
+            hover_title(track),
+            hover_summary_rows(track),
+            self._cursor_global,
+            self._render_view_bounds(),
+        )
+
+    def _render_view_bounds(self) -> QRect:
+        """The render view in global coordinates, so the card stays over the map
+        rather than spilling across a dock."""
+        return QRect(self.interactor.mapToGlobal(QPoint(0, 0)), self.interactor.size())
 
     @staticmethod
     def _wheel_notches(event) -> float:
@@ -208,5 +286,8 @@ class MainWindow(QMainWindow):
         Qt destroys the widget before VTK finalises its GL context otherwise,
         which segfaults on exit rather than raising anything catchable.
         """
+        # A tool window is not a child in the window-system sense, so it outlives
+        # its parent's close and is left on screen with nothing behind it.
+        self.hover_card.hide()
         self.interactor.close()
         event.accept()

@@ -59,7 +59,12 @@ class AppState:
         self.tracks = track_store if track_store is not None else TrackStore()
         self.camera_mode = CameraMode.GLOBAL
         self.focus_icao: str | None = None
+        # Which aircraft the cursor is over. Separate from the focus: hovering
+        # asks what something is, focusing says which one the tool is about.
+        self.hovered_icao: str | None = None
         self.graticule_visible = True
+        # Off by default: the minor lines only resolve once zoomed well in.
+        self.minor_graticule_visible = False
         self.traffic_visible = True
         self.trails_visible = True
 
@@ -205,6 +210,33 @@ class AppState:
         self._refresh_track_visuals()
         self._notify()
 
+    # -- hover ----------------------------------------------------------------
+
+    @property
+    def hovered_track(self) -> Track | None:
+        """The aircraft under the cursor, or None if the cursor is over nothing."""
+        return self.tracks.get(self.hovered_icao) if self.hovered_icao else None
+
+    def hover_at_screen(self, x_px: float, y_px: float) -> str | None:
+        """Note whichever aircraft the cursor is over, and report what that was.
+
+        Notifies only when the answer changes. This runs on every mouse-move, and
+        a listener that repaints the panels cannot run at that rate - but hovering
+        on and off an aircraft happens at human speed.
+        """
+        return self._set_hovered(self._scene.pick_aircraft(x_px, y_px))
+
+    def clear_hover(self) -> None:
+        """Forget the hovered aircraft, for when the cursor leaves the view."""
+        self._set_hovered(None)
+
+    def _set_hovered(self, icao_address: str | None) -> str | None:
+        if icao_address == self.hovered_icao:
+            return icao_address
+        self.hovered_icao = icao_address
+        self._notify()
+        return icao_address
+
     def focus_at_screen(self, x_px: float, y_px: float) -> str | None:
         """Focus whatever an on-screen click landed on, and report what that was.
 
@@ -248,6 +280,25 @@ class AppState:
     def toggle_graticule(self) -> None:
         """Flip the graticule's visibility."""
         self.set_graticule_visible(not self.graticule_visible)
+
+    def set_minor_graticule_visible(self, visible: bool) -> None:
+        """Show or hide the one-degree subdivision of the graticule.
+
+        Independent of the major graticule rather than nested under it: reading a
+        position off the fine lines without the coarse ones to count from is not
+        a state anyone wants, but the reverse is a normal way to work.
+        """
+        if visible == self.minor_graticule_visible:
+            return
+        self.minor_graticule_visible = visible
+        if self._scene.minor_graticule is not None:
+            self._scene.minor_graticule.set_visible(visible)
+        self._render()
+        self._notify()
+
+    def toggle_minor_graticule(self) -> None:
+        """Flip the minor graticule's visibility."""
+        self.set_minor_graticule_visible(not self.minor_graticule_visible)
 
     def set_traffic_visible(self, visible: bool) -> None:
         """Show or hide aircraft, in whichever form they are being drawn.
@@ -366,6 +417,9 @@ class AppState:
         if self.focus_icao in dropped:
             # Same as a deliberate unfocus: the attached views lose their subject.
             self.clear_focus()
+        if self.hovered_icao in dropped:
+            # The cursor has not moved, but what it was over is gone.
+            self.clear_hover()
         self._refresh_track_visuals()
         self._notify()
         return dropped

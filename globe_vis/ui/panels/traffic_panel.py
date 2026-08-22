@@ -42,6 +42,7 @@ class TrafficPanel(SidePanel):
         self.aircraft_list.set_selected(app_state.focus_icao)
         self.layer_toggles.set_states({
             "GRATICULE": app_state.graticule_visible,
+            "MINOR GRID": app_state.minor_graticule_visible,
             "TRAFFIC": app_state.traffic_visible,
             "TRAILS": app_state.trails_visible,
         })

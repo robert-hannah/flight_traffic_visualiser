@@ -104,6 +104,21 @@ def _stylesheet() -> str:
         border-bottom: 1px solid {BORDER};
     }}
 
+    /* The summary that follows the cursor over the render view. */
+    QWidget#HoverCard {{
+        background-color: {SURFACE};
+        border: 1px solid {BORDER};
+        border-radius: 3px;
+    }}
+    /* Text, not the accent: the accent means "this is the focused aircraft", and
+       hovering one must not look like having selected it. */
+    QWidget#HoverCard QLabel[role="title"] {{
+        color: {TEXT};
+        font-family: {MONO_FAMILY};
+        font-size: {DATA_FONT_SIZE_PX}px;
+        letter-spacing: 2px;
+    }}
+
     /* Segmented switches: one option of several, no motion. */
     QWidget#PillSwitch {{
         background-color: {BACKGROUND};

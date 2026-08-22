@@ -8,7 +8,7 @@ stops being true.
 | Module | Contains |
 |---|---|
 | `state.py` | `AppState` — focus, camera mode, layer visibility, sources, ingest |
-| `telemetry.py` | `telemetry_rows` — the focused aircraft as label/value pairs |
+| `telemetry.py` | `telemetry_rows` — the focused aircraft as label/value pairs, and the hover card's subset of them |
 | `roster.py` | `roster_rows` — every track as a formatted list row |
 
 ## The contract

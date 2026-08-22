@@ -8,7 +8,12 @@ from globe_vis.geodesy.wgs84 import (
     WGS84_SEMI_MINOR_AXIS_M,
     metres_to_radii,
 )
-from globe_vis.scene.graticule import LIMB_FADE_FRACTION, build_graticule, limb_fade_alpha
+from globe_vis.scene.graticule import (
+    LIMB_FADE_FRACTION,
+    MINOR_GRATICULE_DIVISIONS,
+    build_graticule,
+    limb_fade_alpha,
+)
 
 CRUISE_DISTANCE_RADII = 1.0 + metres_to_radii(10_000.0)
 GLOBAL_VIEW_DISTANCE_RADII = 4.0
@@ -67,6 +72,24 @@ def test_graticule_mesh_structure():
     assert graticule.n_lines == 35
     assert graticule.n_points == 35 * 181
     assert graticule["rgba"].shape == (graticule.n_points, 4)
+
+
+def test_the_minor_graticule_leaves_out_the_lines_the_major_one_draws():
+    """A minor line laid over every major one reads brighter than its neighbours
+    and costs points to say nothing."""
+    major_spacing_deg = 15.0
+    minor_spacing_deg = major_spacing_deg / MINOR_GRATICULE_DIVISIONS
+    minor = build_graticule(
+        spacing_deg=minor_spacing_deg, points_per_line=181, omit_spacing_deg=major_spacing_deg
+    )
+    # 360 meridians and 179 parallels at one degree, less the 24 and 11 the major
+    # graticule already covers.
+    assert minor.n_lines == (360 - 24) + (179 - 11)
+
+    # The two meshes partition the fine graticule: nothing dropped, nothing twice.
+    major = build_graticule(spacing_deg=major_spacing_deg, points_per_line=181)
+    everything = build_graticule(spacing_deg=minor_spacing_deg, points_per_line=181)
+    assert minor.n_lines + major.n_lines == everything.n_lines
 
 
 def test_graticule_points_lie_on_the_ellipsoid():

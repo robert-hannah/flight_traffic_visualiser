@@ -18,14 +18,32 @@ LIMB_FADE_FRACTION = 0.05
 # ellipsoid at every zoom, small enough not to lift far-side lines through it.
 GRATICULE_LINE_DEPTH_OFFSET = -8.0
 
+# How many minor intervals each major interval is divided into. 15 puts the minor
+# lines on whole degrees, which is the unit positions are read and quoted in.
+MINOR_GRATICULE_DIVISIONS = 15
 
-def build_graticule(spacing_deg: float = 15.0, points_per_line: int = 361) -> pv.PolyData:
+
+def _is_multiple_of(value_deg: float, spacing_deg: float) -> bool:
+    """True when a line lands on a multiple of the given spacing."""
+    remainder = abs(value_deg) % spacing_deg
+    return min(remainder, spacing_deg - remainder) < 1.0e-9
+
+
+def build_graticule(
+    spacing_deg: float = 15.0,
+    points_per_line: int = 361,
+    omit_spacing_deg: float | None = None,
+) -> pv.PolyData:
     """Build lat/lon lines as one PolyData holding many polylines.
 
     One mesh rather than one actor per line: a hundred actors is a hundred draw
     calls per frame, which is measurable once aircraft animate on top. An 'rgba'
     point array is attached so per-point alpha can be rewritten each frame
     without rebuilding or re-adding the mesh.
+
+    `omit_spacing_deg` drops lines that a coarser graticule already draws, so the
+    minor mesh does not lay a second line over every major one - double-drawn
+    lines read brighter than their neighbours and cost points for nothing.
     """
     line_points: list[NDArray[np.float64]] = []
     line_connectivity: list[int] = []
@@ -40,12 +58,19 @@ def build_graticule(spacing_deg: float = 15.0, points_per_line: int = 361) -> pv
         line_connectivity.extend(range(next_point_index, next_point_index + len(points)))
         next_point_index += len(points)
 
+    def is_omitted(degrees: float) -> bool:
+        return omit_spacing_deg is not None and _is_multiple_of(degrees, omit_spacing_deg)
+
     for longitude_deg in np.arange(-180.0, 180.0, spacing_deg):
+        if is_omitted(longitude_deg):
+            continue
         latitudes_rad = np.radians(np.linspace(-90.0, 90.0, points_per_line))
         append_polyline(latitudes_rad, np.full_like(latitudes_rad, np.radians(longitude_deg)))
 
     # Poles excluded: a parallel at +-90 degrees is a single point.
     for latitude_deg in np.arange(-90.0 + spacing_deg, 90.0, spacing_deg):
+        if is_omitted(latitude_deg):
+            continue
         longitudes_rad = np.radians(np.linspace(-180.0, 180.0, points_per_line))
         append_polyline(np.full_like(longitudes_rad, np.radians(latitude_deg)), longitudes_rad)
 
@@ -94,10 +119,16 @@ class FadedGraticule:
         base_colour: tuple[int, int, int] = (255, 255, 255),
         base_alpha: float = 0.30,
         line_width: int = 1,
+        omit_spacing_deg: float | None = None,
+        visible: bool = True,
     ):
-        self.mesh = build_graticule(spacing_deg=spacing_deg)
+        self.mesh = build_graticule(spacing_deg=spacing_deg, omit_spacing_deg=omit_spacing_deg)
         self.base_colour = np.array(base_colour, dtype=np.uint8)
         self.base_alpha = base_alpha
+        self._visible = visible
+        # Kept so a graticule switched back on can catch up on the frames it sat
+        # out, rather than showing the alpha from wherever the camera last was.
+        self._last_view: ViewGeometry | None = None
 
         # Cached once: the fade is then a single dot product per frame, about 12k
         # points at 15 degree spacing.
@@ -105,6 +136,7 @@ class FadedGraticule:
         self._point_directions_unit = self.mesh.points / point_norms
 
         self.actor = plotter.add_mesh(self.mesh, scalars="rgba", rgba=True, line_width=line_width)
+        self.actor.SetVisibility(visible)
         mapper = self.actor.GetMapper()
         # Shifts the lines towards the viewer in DEPTH ONLY, leaving the geometry
         # on the ellipsoid. Scale-free, unlike a radial offset, which shows
@@ -113,7 +145,17 @@ class FadedGraticule:
         mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0.0, GRATICULE_LINE_DEPTH_OFFSET)
 
     def update_for_camera(self, view: ViewGeometry) -> None:
-        """Recompute per-point alpha for the current camera pose."""
+        """Recompute per-point alpha for the current camera pose.
+
+        Skipped while hidden. This runs on every mouse-move of a drag, and the
+        minor graticule is a couple of hundred thousand points - not something to
+        rewrite and re-upload for an actor nobody is drawing.
+        """
+        self._last_view = view
+        if self._visible:
+            self._write_alpha(view)
+
+    def _write_alpha(self, view: ViewGeometry) -> None:
         fade = limb_fade_alpha(
             self._point_directions_unit, view.camera_direction_unit,
             view.distance_from_centre_radii, view.surface_radius_radii,
@@ -126,3 +168,7 @@ class FadedGraticule:
     def set_visible(self, visible: bool) -> None:
         """Show or hide the graticule without rebuilding it."""
         self.actor.SetVisibility(visible)
+        self._visible = visible
+        # Catch up on whatever the camera did while this was off.
+        if visible and self._last_view is not None:
+            self._write_alpha(self._last_view)
