@@ -9,6 +9,15 @@ from typing import Callable, Protocol, runtime_checkable
 from globe_vis.data.sources import TrackSource
 from globe_vis.data.track import TrackObservation
 
+
+def epoch_ms() -> int:
+    """Milliseconds since the Unix epoch - the scale every timestamp is stamped on.
+
+    `time.time_ns` rather than `time.time` so the millisecond is exact rather
+    than rounded out of a float that is already carrying a 1.7-trillion offset.
+    """
+    return time.time_ns() // 1_000_000
+
 # How often the worker asks its source for data. Faster than the ~1 Hz report
 # rate so a batch waits at most this long, slow enough that a quiet source costs
 # nothing. A blocking network source ignores this entirely - it simply returns
@@ -44,7 +53,7 @@ class DirectReader:
     """
 
     source: TrackSource
-    clock: Callable[[], float] = time.monotonic
+    clock: Callable[[], int] = epoch_ms
 
     def drain(self) -> list[TrackObservation]:
         """Poll the source once and hand back whatever it produced."""
@@ -76,7 +85,10 @@ class ThreadedReader:
 
     source: TrackSource
     interval_s: float = DEFAULT_POLL_INTERVAL_S
-    clock: Callable[[], float] = time.monotonic
+    #: Wall clock, not monotonic: what it returns is stamped onto observations and
+    #: leaves the process, so it has to be a time the outside world agrees on. The
+    #: poll interval below is a duration and needs no clock at all.
+    clock: Callable[[], int] = epoch_ms
     queue_depth: int = DEFAULT_QUEUE_DEPTH
 
     _queue: deque[list[TrackObservation]] = field(init=False, repr=False)

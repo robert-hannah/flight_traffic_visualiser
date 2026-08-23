@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 from typing import Callable
@@ -29,9 +30,16 @@ from globe_vis.ui.theme import apply_base_style
 WORLD_TEXTURE_PATH = Path(__file__).parent / "world_map.jpg"
 DEMO_RECORDING_PATH = Path(__file__).parent / "recordings" / "demo_traffic.jsonl"
 
-# How often the main thread drains the ingest queue. Faster than the ~1 Hz data
-# rate on purpose, so frame rate is not tied to report rate.
-SOURCE_PUMP_INTERVAL_MS = 100
+# How often the main thread drains the ingest queue. This is also the traffic
+# display rate: aircraft only move on screen when a pump tick ingests. Faster
+# than the ~1 Hz data rate on purpose, so what is drawn is not tied to how often
+# the feed reports. Override with --fps.
+DEFAULT_DISPLAY_RATE_HZ = 10.0
+
+# Below this the picture visibly steps; above it the pump is redrawing a scene
+# that has not changed. Neither is an error, so these only bound the absurd.
+MIN_DISPLAY_RATE_HZ = 0.1
+MAX_DISPLAY_RATE_HZ = 120.0
 
 # Camera flights are animated, so they need a frame rate rather than a data rate.
 CAMERA_TICK_INTERVAL_MS = 16
@@ -108,6 +116,25 @@ def build_source_catalogue() -> dict[str, Callable[[], TrackSource]]:
     return catalogue
 
 
+def build_combined_sources(
+    catalogue: dict[str, Callable[[], TrackSource]]
+) -> dict[str, tuple[str, ...]]:
+    """The views that draw more than one feed at once.
+
+    One pill showing everything, offered only when there is more than one feed to
+    combine - a MERGED pill beside a single source would be the same picture
+    under a second name.
+
+    ONE ASSUMPTION: the feeds do not share ICAO addresses. Two aircraft claiming
+    one address merge into a single track whose trail jumps between them. The
+    synthetic fleet and the demo recording were seeded apart, and a real feed
+    reports real addresses, so this holds for what is offered here.
+    """
+    if len(catalogue) < 2:
+        return {}
+    return {"MERGED": tuple(catalogue)}
+
+
 def build_scene(plotter: pv.Plotter) -> tuple[GlobalScene, GlobeCameraController]:
     """Populate the render view and take control of its cameras.
 
@@ -124,9 +151,43 @@ def build_scene(plotter: pv.Plotter) -> tuple[GlobalScene, GlobeCameraController
     return scene, controller
 
 
+def display_interval_ms(rate_hz: float) -> int:
+    """Milliseconds between pump ticks for a requested rate, clamped to the sane range.
+
+    Rounded to a whole millisecond because that is the resolution QTimer takes;
+    at 10 Hz the rounding is under a tenth of a percent.
+    """
+    clamped_hz = min(max(rate_hz, MIN_DISPLAY_RATE_HZ), MAX_DISPLAY_RATE_HZ)
+    return round(1000.0 / clamped_hz)
+
+
+def parse_arguments(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
+    """Split our own options out of the command line, leaving the rest for Qt.
+
+    `parse_known_args` rather than `parse_args`: Qt reads argv too, for platform
+    flags like -style, and swallowing those would be a surprising thing for a
+    display-rate option to do.
+    """
+    parser = argparse.ArgumentParser(description=__doc__, add_help=False)
+    parser.add_argument(
+        "--fps",
+        type=float,
+        default=DEFAULT_DISPLAY_RATE_HZ,
+        metavar="HZ",
+        help=(
+            f"how often traffic is redrawn, in Hz "
+            f"(default {DEFAULT_DISPLAY_RATE_HZ:g}, "
+            f"clamped to {MIN_DISPLAY_RATE_HZ:g}-{MAX_DISPLAY_RATE_HZ:g})"
+        ),
+    )
+    parser.add_argument("-h", "--help", action="help", help="show this message and exit")
+    return parser.parse_known_args(argv[1:])
+
+
 def main() -> int:
     """Start the Qt application. Qt owns the event loop; VTK no longer runs one."""
-    application = QApplication(sys.argv)
+    arguments, qt_arguments = parse_arguments(sys.argv)
+    application = QApplication(sys.argv[:1] + qt_arguments)
     # Before any widget exists, or half the application keeps the native style.
     apply_base_style(application)
 
@@ -138,13 +199,16 @@ def main() -> int:
     controller.on_pose_changed = make_pose_readout(window, controller)
     controller.apply_to_camera()  # populates the readouts before the first frame
 
+    source_catalogue = build_source_catalogue()
     app_state = AppState(
         scene=scene,
         camera_controller=controller,
         render=window.interactor.render,
-        source_factories=build_source_catalogue(),
-        # Each source gets its own worker thread; the timer below is the only
-        # thing that touches the scene.
+        source_factories=source_catalogue,
+        combined_sources=build_combined_sources(source_catalogue),
+        # Every source gets its own worker thread and runs from startup, so
+        # switching feeds is instant and the one left behind keeps its history
+        # advancing. The timer below is the only thing that touches the scene.
         reader_factory=ThreadedReader,
     )
     window.bind_app_state(app_state)
@@ -156,7 +220,7 @@ def main() -> int:
     # also decouples frame rate from report rate.
     pump_timer = QTimer(window)
     pump_timer.timeout.connect(app_state.pump_source)
-    pump_timer.start(SOURCE_PUMP_INTERVAL_MS)
+    pump_timer.start(display_interval_ms(arguments.fps))
     # Advances a flight to a newly selected aircraft. A no-op the rest of the
     # time, which is most of it.
     camera_timer = QTimer(window)

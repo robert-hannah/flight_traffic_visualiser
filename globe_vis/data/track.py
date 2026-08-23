@@ -22,12 +22,31 @@ class TrackPoint:
     heading, pitch and roll are computed separately in `data.pose`.
     """
 
-    time_s: float
+    #: Milliseconds since the Unix epoch. EVERY SOURCE STAMPS THIS SAME SCALE,
+    #: which is what lets reports from different feeds be compared, sorted and
+    #: expired together without anything downstream reconciling clocks. A source
+    #: whose wire format counts from something else converts on the way in, as it
+    #: already does for feet and knots.
+    #:
+    #: This is the one place the project departs from SI seconds, because it is
+    #: what feeds carry on the wire. The rule that falls out: a *timestamp* is
+    #: `_ms` since the epoch, a *duration* stays `_s`.
+    time_ms: int
     latitude_deg: float
     longitude_deg: float
+    #: Above the WGS84 ellipsoid.
     altitude_m: float
+    #: Direction of travel over the ground, degrees clockwise from true north.
+    #: NOT the direction the nose points - in a crosswind the two differ by the
+    #: crab angle, which ADS-B does not carry. `data.pose` uses this as heading
+    #: anyway, and says why.
     ground_track_deg: float = 0.0
+    #: Speed over the ground. Not airspeed: the difference is the wind.
     ground_speed_mps: float = 0.0
+    #: Climb positive, descent negative. Zero is level flight. Reported this way
+    #: round even though the frame the airframes are placed in counts down as
+    #: positive - this mirrors the wire, and `data.pose` turns it into an angle
+    #: rather than a velocity component, so the two never have to agree.
     vertical_rate_mps: float = 0.0
 
 
@@ -119,15 +138,19 @@ class TrackStore:
         for observation in observations:
             self.ingest(observation)
 
-    def drop_stale(self, now_s: float, timeout_s: float = 60.0) -> list[str]:
+    def drop_stale(self, now_ms: int, timeout_s: float = 60.0) -> list[str]:
         """Remove tracks with no report in `timeout_s`, returning their addresses.
 
         Aircraft leave coverage without announcing it; without this they hang in
         the scene forever at their last known position.
+
+        `now_ms` is an epoch timestamp, `timeout_s` a duration - the project's
+        split, and the reason the comparison converts one of them.
         """
+        timeout_ms = timeout_s * 1000.0
         stale_addresses = [
             address for address, track in self._tracks.items()
-            if track.latest is not None and now_s - track.latest.time_s > timeout_s
+            if track.latest is not None and now_ms - track.latest.time_ms > timeout_ms
         ]
         for address in stale_addresses:
             del self._tracks[address]

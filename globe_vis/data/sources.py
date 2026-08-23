@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Protocol, Sequence, runtime_checkable
 
@@ -22,8 +22,16 @@ class TrackSource(Protocol):
     Replay is not optional - an airgapped development machine has no live feed.
     """
 
-    def poll(self, time_s: float) -> list[TrackObservation]:
-        """Return all reports available at `time_s`, oldest first. Never blocks."""
+    def poll(self, time_ms: int) -> list[TrackObservation]:
+        """Return all reports available at `time_ms`, oldest first. Never blocks.
+
+        `time_ms` is milliseconds since the Unix epoch, and so is every timestamp
+        on the way out. Converting to that scale is the source's job - a
+        recording counting from zero re-stamps to now, a feed carrying seconds
+        multiplies - because it is the only layer that knows what its own clock
+        meant. Downstream compares, sorts and expires reports from every feed
+        together, and can only do that if they already agree.
+        """
         ...
 
 
@@ -100,14 +108,14 @@ class SyntheticFlight:
             self.altitude_m = float(np.clip(self.altitude_m, self.min_altitude_m, self.max_altitude_m))
             self.vertical_rate_mps = -self.vertical_rate_mps
 
-    def observe(self, time_s: float) -> TrackObservation:
+    def observe(self, time_ms: int) -> TrackObservation:
         """Snapshot the current state as a position report."""
         return TrackObservation(
             icao_address=self.icao_address,
             callsign=self.callsign,
             aircraft_type_icao=self.aircraft_type_icao,
             point=TrackPoint(
-                time_s=time_s,
+                time_ms=time_ms,
                 latitude_deg=self.latitude_deg,
                 longitude_deg=self.longitude_deg,
                 altitude_m=self.altitude_m,
@@ -134,7 +142,7 @@ class SyntheticTrackSource:
 
     flights: list[SyntheticFlight]
     report_interval_s: float = 1.0
-    _last_report_time_s: float | None = field(default=None, init=False, repr=False)
+    _last_report_time_ms: int | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def random_fleet(
@@ -167,27 +175,49 @@ class SyntheticTrackSource:
             ))
         return cls(flights=flights, report_interval_s=report_interval_s)
 
-    def poll(self, time_s: float) -> list[TrackObservation]:
-        """Advance the fleet to `time_s` and report, if an interval has elapsed."""
-        if self._last_report_time_s is None:
-            self._last_report_time_s = time_s
-            return [flight.observe(time_s) for flight in self.flights]
+    def poll(self, time_ms: int) -> list[TrackObservation]:
+        """Advance the fleet to `time_ms` and report, if an interval has elapsed."""
+        if self._last_report_time_ms is None:
+            self._last_report_time_ms = time_ms
+            return [flight.observe(time_ms) for flight in self.flights]
 
-        elapsed_s = time_s - self._last_report_time_s
+        # Epoch milliseconds in, an integration step in seconds out.
+        elapsed_s = (time_ms - self._last_report_time_ms) / 1000.0
         if elapsed_s < self.report_interval_s:
             return []
 
-        self._last_report_time_s = time_s
+        self._last_report_time_ms = time_ms
         for flight in self.flights:
             flight.advance(elapsed_s)
-        return [flight.observe(time_s) for flight in self.flights]
+        return [flight.observe(time_ms) for flight in self.flights]
+
+
+def _restamped(observation: TrackObservation, offset_ms: int) -> TrackObservation:
+    """Shift one recorded report onto the caller's clock."""
+    return replace(
+        observation, point=replace(observation.point, time_ms=observation.point.time_ms + offset_ms)
+    )
 
 
 def observation_to_dict(observation: TrackObservation) -> dict:
-    """Flatten an observation into the one-line JSON record `ReplayTrackSource` reads."""
+    """Flatten an observation into the one-line JSON record `ReplayTrackSource` reads.
+
+    Keys are abbreviated because there is one per report per aircraft per second
+    and the file is read by eye often enough to want it on one line:
+
+        t_ms     epoch milliseconds        lat_deg  latitude
+        icao     24-bit address, hex       lon_deg  longitude
+        callsign flight number             alt_m    altitude above the ellipsoid
+        type     ICAO type, e.g. A320      trk_deg  ground track, true north
+                                           gs_mps   ground speed
+                                           vs_mps   vertical rate, climb positive
+
+    The last three are what `data.pose` turns into yaw, pitch and roll - see
+    `TrackPoint` for what each one does and does not mean.
+    """
     point = observation.point
     return {
-        "t": point.time_s,
+        "t_ms": point.time_ms,
         "icao": observation.icao_address,
         "callsign": observation.callsign,
         "type": observation.aircraft_type_icao,
@@ -207,7 +237,7 @@ def observation_from_dict(record: dict) -> TrackObservation:
         callsign=record.get("callsign", ""),
         aircraft_type_icao=record.get("type", ""),
         point=TrackPoint(
-            time_s=record["t"],
+            time_ms=int(record["t_ms"]),
             latitude_deg=record["lat_deg"],
             longitude_deg=record["lon_deg"],
             altitude_m=record["alt_m"],
@@ -229,7 +259,18 @@ class ReplayTrackSource:
     """Replays a recorded JSON Lines file in its original timing.
 
     The recording's own clock is anchored to the first `poll`, so a file recorded
-    at any wall-clock time plays back from the moment the app starts.
+    at any wall-clock time plays back from the moment the app starts - and the
+    reports it hands out are **re-stamped to the epoch clock it is polled on**,
+    not to the times in the file. Two reasons, and the first alone settles it:
+
+    - A recording is old by definition. Handing out its original timestamps
+      would present every aircraft as hours or days stale, and the staleness
+      sweep would delete the lot on the first tick.
+    - Timestamps only mean anything if all feeds share a scale. Re-stamping here
+      is what lets a replay sit in a merged view beside a live feed.
+
+    Looping re-anchors, so the reports keep advancing rather than jumping back a
+    recording's length every time it comes round.
     """
 
     def __init__(self, path: Path | str, loop: bool = False):
@@ -237,11 +278,11 @@ class ReplayTrackSource:
             records = [observation_from_dict(json.loads(line)) for line in handle if line.strip()]
         # Sorted so a file written out of order still replays chronologically.
         self._observations: Sequence[TrackObservation] = sorted(
-            records, key=lambda observation: observation.point.time_s
+            records, key=lambda observation: observation.point.time_ms
         )
         self._loop = loop
         self._cursor = 0
-        self._poll_start_time_s: float | None = None
+        self._poll_start_time_ms: int | None = None
 
     def __len__(self) -> int:
         return len(self._observations)
@@ -251,25 +292,33 @@ class ReplayTrackSource:
         """Span of the recording in seconds; zero if it holds fewer than two reports."""
         if len(self._observations) < 2:
             return 0.0
-        return self._observations[-1].point.time_s - self._observations[0].point.time_s
+        span_ms = self._observations[-1].point.time_ms - self._observations[0].point.time_ms
+        return span_ms / 1000.0
 
-    def poll(self, time_s: float) -> list[TrackObservation]:
-        """Return every report whose timestamp has been reached since the last call."""
+    def poll(self, time_ms: int) -> list[TrackObservation]:
+        """Return every report reached since the last call, stamped for `time_ms`."""
         if not self._observations:
             return []
-        if self._poll_start_time_s is None:
-            self._poll_start_time_s = time_s
+        if self._poll_start_time_ms is None:
+            self._poll_start_time_ms = time_ms
 
-        recording_start_s = self._observations[0].point.time_s
-        playback_time_s = recording_start_s + (time_s - self._poll_start_time_s)
+        recording_start_ms = self._observations[0].point.time_ms
+        # What to add to a recorded timestamp to place it on the caller's clock.
+        # Constant within a pass, so the gaps between reports come through
+        # exactly as recorded - which pitch and roll are estimated from.
+        offset_ms = self._poll_start_time_ms - recording_start_ms
+        playback_time_ms = time_ms - offset_ms
 
         due: list[TrackObservation] = []
         while (self._cursor < len(self._observations)
-               and self._observations[self._cursor].point.time_s <= playback_time_s):
-            due.append(self._observations[self._cursor])
+               and self._observations[self._cursor].point.time_ms <= playback_time_ms):
+            due.append(_restamped(self._observations[self._cursor], offset_ms))
             self._cursor += 1
 
         if self._loop and self._cursor >= len(self._observations):
+            # Re-anchor, or the next pass hands out timestamps a recording's
+            # length in the past and the staleness sweep deletes the aircraft
+            # just as they come round again.
             self._cursor = 0
-            self._poll_start_time_s = time_s
+            self._poll_start_time_ms = time_ms
         return due

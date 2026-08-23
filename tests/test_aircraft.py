@@ -41,7 +41,7 @@ def store_with(*aircraft: tuple[str, float, float], report_count: int = 2) -> Tr
             store.ingest(TrackObservation(
                 icao_address=icao_address,
                 point=TrackPoint(
-                    time_s=float(index),
+                    time_ms=float(index),
                     latitude_deg=latitude_deg,
                     longitude_deg=longitude_deg + index * 0.01,
                     altitude_m=CRUISE_ALTITUDE_M,

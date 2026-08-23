@@ -21,7 +21,7 @@ from globe_vis.geodesy.wgs84 import geodetic_to_ecef_m, metres_to_radii, radii_t
 from globe_vis.scene.layers import GLOBE_LAYER, LAYER_COUNT, LOCAL_LAYER
 from globe_vis.scene.traffic import SYMBOL_VERTEX_COUNT
 from globe_vis.scene.world import SKY_COLOUR, SPACE_COLOUR
-from globe_vis.ui.main_window import MainWindow
+from globe_vis.ui.main_window import DOCK_WIDTH_PX, MainWindow
 from globe_vis.ui.panels.readout_bar import EMPTY_SLOT_TEXT
 from globe_vis.ui.theme import BACKGROUND, apply_base_style
 from main import START_LATITUDE_DEG, START_LONGITUDE_DEG, build_scene, make_pose_readout
@@ -39,11 +39,11 @@ class StubSource:
     def __init__(self, icao_address: str):
         self.icao_address = icao_address
 
-    def poll(self, time_s: float) -> list[TrackObservation]:
+    def poll(self, time_ms: float) -> list[TrackObservation]:
         return [TrackObservation(
             icao_address=self.icao_address,
             point=TrackPoint(
-                time_s=time_s, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0
+                time_ms=time_ms, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0
             ),
         )]
 
@@ -123,6 +123,102 @@ def test_the_application_is_themed(application):
     """
     assert application.styleSheet(), "no stylesheet applied"
     assert application.palette().color(QPalette.Window).name() == BACKGROUND
+
+
+# -- tabs ----------------------------------------------------------------------
+
+def test_the_shell_opens_on_the_globe(window):
+    """Two pages, and the map is the one the tool is for."""
+    captions = [window.tab_bar.tabText(i) for i in range(window.tab_bar.count())]
+    assert captions == ["GLOBE", "DATA"]
+    assert window.pages.currentWidget() is window.globe_page
+
+
+def test_the_tabs_hold_the_same_place_on_both_pages(window):
+    """The reason the bar is not inside a QTabWidget. Its central area sits
+    between the docks, so the bar would start right of the left dock on the
+    globe page and jump to the window edge on the data page, where the docks are
+    hidden."""
+    window.show_page(window.globe_page)
+    QApplication.processEvents()
+    on_globe = window.tab_bar.mapTo(window, QPoint(0, 0))
+
+    window.show_page(window.data_page)
+    QApplication.processEvents()
+    on_data = window.tab_bar.mapTo(window, QPoint(0, 0))
+
+    assert on_globe == on_data
+    # And at the top left of the window, not indented past a dock.
+    assert on_globe.x() < DOCK_WIDTH_PX
+
+    window.show_page(window.globe_page)
+    QApplication.processEvents()
+
+
+def test_the_data_page_lays_out_every_blank_region(window):
+    page = window.data_page
+    assert list(page.panels) == [
+        "ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO", "FOXTROT", "GOLF",
+    ]
+    assert page.panels["ALPHA"].caption.text() == "BLANK WIDGET ALPHA"
+
+
+def test_the_data_page_has_wide_and_tall_regions(window):
+    """Asserted on real geometry, not the spec: a stretch factor or a minimum
+    size can undo what the row and column spans asked for."""
+    window.show_page(window.data_page)
+    QApplication.processEvents()
+    panels = window.data_page.panels
+
+    assert panels["ALPHA"].width() > panels["ALPHA"].height() * 2
+    assert panels["BRAVO"].height() > panels["BRAVO"].width()
+    assert panels["CHARLIE"].width() > panels["CHARLIE"].height()
+
+    window.show_page(window.globe_page)
+    QApplication.processEvents()
+
+
+def test_a_caption_sits_at_the_top_of_its_region(window):
+    """Not floating in the middle: an empty body layout claims no space, so the
+    caption absorbs the slack unless something stops it."""
+    window.show_page(window.data_page)
+    QApplication.processEvents()
+    tall = window.data_page.panels["BRAVO"]
+
+    assert tall.caption.height() < tall.height() / 2
+    assert tall.caption.y() < tall.height() / 4
+
+    window.show_page(window.globe_page)
+    QApplication.processEvents()
+
+
+def test_the_docks_come_and_go_with_the_globe(window):
+    """They list aircraft and toggle map layers, so on the data page they would
+    be chrome for something not on screen."""
+    assert all(dock.isVisible() for dock in window._docks)
+
+    window.show_page(window.data_page)
+    QApplication.processEvents()
+    assert not any(dock.isVisible() for dock in window._docks)
+
+    window.show_page(window.globe_page)
+    QApplication.processEvents()
+    assert all(dock.isVisible() for dock in window._docks)
+
+
+def test_the_globe_still_renders_after_a_trip_to_the_data_page(window):
+    """Hiding a QVTKRenderWindowInteractor can cost it its GL context, and the
+    failure is a blank view rather than an exception."""
+    window.show_page(window.data_page)
+    QApplication.processEvents()
+    window.show_page(window.globe_page)
+    QApplication.processEvents()
+
+    # The globe's own texture is enough to tell a live context from a cleared
+    # buffer. Deliberately no `pump_source` here - the window is shared across
+    # this module, and a track left behind is a later test's problem.
+    image = window.interactor.screenshot(return_img=True)
+    assert image is not None and image.std() > 1.0
 
 
 def test_shell_has_a_dock_on_each_side(window):
@@ -235,7 +331,7 @@ def test_top_bar_reports_the_command_layer_state(window):
 
     app_state.ingest_observations([TrackObservation(
         icao_address="ABC123",
-        point=TrackPoint(time_s=0.0, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0),
+        point=TrackPoint(time_ms=0.0, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0),
         callsign="BAW123",
     )])
     assert window.top_bar._centre_label.text() == "TRACKS 1"
@@ -261,11 +357,11 @@ def test_clicking_a_pill_switches_the_feed(window):
 
     window.telemetry_panel.source_switch._buttons["BRAVO"].click()
     assert app_state.active_source_name == "BRAVO"
-    # The previous feed's picture goes with it.
-    assert len(app_state.tracks) == 0
-
-    app_state.pump_source()
+    # Instant: BRAVO has been collecting since the window opened, so its picture
+    # is already there rather than arriving on the next pump.
     assert "BBB222" in app_state.tracks
+    # And it is BRAVO's picture alone - the feeds are not blended.
+    assert "AAA111" not in app_state.tracks
 
 
 def test_switching_the_source_elsewhere_moves_the_pill(window):
@@ -593,15 +689,38 @@ def test_shutdown_stops_the_worker(window):
         source_factories={"THREADED": lambda: StubSource("TTT222")},
         reader_factory=lambda source: ThreadedReader(source, interval_s=0.01),
     )
-    reader = threaded._reader
+    reader = threaded._readers["THREADED"]
     assert reader.is_running
 
     threaded.shutdown()
     assert not reader.is_running
 
 
-def test_switching_source_stops_the_previous_worker(window):
-    """Otherwise every switch leaks a thread still queueing into nothing."""
+def test_shutdown_stops_every_worker_not_just_the_active_one(window):
+    """All sources run at once now, so all of them have to be joined - a missed
+    one is a thread still polling after the interpreter starts going away."""
+    scene, controller = window.scene
+    threaded = AppState(
+        scene=scene,
+        camera_controller=controller,
+        render=window.interactor.render,
+        source_factories={
+            "ALPHA": lambda: StubSource("AAA111"),
+            "BRAVO": lambda: StubSource("BBB222"),
+        },
+        reader_factory=lambda source: ThreadedReader(source, interval_s=0.01),
+    )
+    readers = list(threaded._readers.values())
+    assert len(readers) == 2
+    assert all(reader.is_running for reader in readers)
+
+    threaded.shutdown()
+    assert not any(reader.is_running for reader in readers)
+
+
+def test_switching_source_leaves_the_previous_worker_running(window):
+    """The feed left behind keeps collecting, which is what makes switching back
+    instant and its trail honest about how long ago the reports arrived."""
     scene, controller = window.scene
     threaded = AppState(
         scene=scene,
@@ -614,10 +733,10 @@ def test_switching_source_stops_the_previous_worker(window):
         reader_factory=lambda source: ThreadedReader(source, interval_s=0.01),
     )
     try:
-        first_reader = threaded._reader
+        first_reader = threaded._readers["ALPHA"]
         threaded.set_source("BRAVO")
-        assert not first_reader.is_running
-        assert threaded._reader.is_running
+        assert first_reader.is_running
+        assert threaded._readers["BRAVO"].is_running
     finally:
         threaded.shutdown()
 
@@ -789,11 +908,10 @@ def test_the_camera_keeps_tracking_as_the_aircraft_moves(application, clickable_
     controller.cancel_flight()
     longitude_before = controller.state.longitude_deg
 
-    # The stub reports the same position, so move it and pump another report.
-    clickable_window._app_state._reader.source.icao_address = "AAA111"
+    # The stub reports a fixed position, so hand in a moved one directly.
     app_state.ingest_observations([TrackObservation(
         icao_address="AAA111",
-        point=TrackPoint(time_s=99.0, latitude_deg=51.5, longitude_deg=10.0, altitude_m=10_000.0),
+        point=TrackPoint(time_ms=99.0, latitude_deg=51.5, longitude_deg=10.0, altitude_m=10_000.0),
     )])
     assert controller.state.longitude_deg != pytest.approx(longitude_before)
     assert controller.state.longitude_deg == pytest.approx(10.0, abs=0.01)
@@ -1073,6 +1191,22 @@ def test_hovering_an_aircraft_shows_a_card_naming_it(application, clickable_wind
     assert clickable_window.hover_card.isVisible()
     # The stub feed carries no callsign, so the heading falls back to the address.
     assert clickable_window.hover_card.title.text() == "AAA111"
+
+
+def test_leaving_the_globe_puts_the_hover_card_away(application, clickable_window):
+    """It is a top-level window, so nothing hides it just because the page it
+    belongs to stopped being visible."""
+    app_state = clickable_window._app_state
+    hover_at(application, clickable_window, *screen_position_of(clickable_window, "AAA111"))
+    assert clickable_window.hover_card.isVisible()
+
+    clickable_window.show_page(clickable_window.data_page)
+    QApplication.processEvents()
+    assert not clickable_window.hover_card.isVisible()
+    assert app_state.hovered_icao is None
+
+    clickable_window.show_page(clickable_window.globe_page)
+    QApplication.processEvents()
 
 
 def test_hovering_empty_sky_hides_the_card(application, clickable_window):

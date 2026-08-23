@@ -23,9 +23,9 @@ def track_with(*points: TrackPoint, callsign: str = "BAW123", type_icao: str = "
     return store.get("ABC123")
 
 
-def cruise_point(time_s: float = 0.0, **overrides) -> TrackPoint:
+def cruise_point(time_ms: float = 0.0, **overrides) -> TrackPoint:
     fields = dict(
-        time_s=time_s, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0,
+        time_ms=time_ms, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0,
         ground_track_deg=90.0, ground_speed_mps=230.0, vertical_rate_mps=0.0,
     )
     fields.update(overrides)

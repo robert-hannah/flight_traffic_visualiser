@@ -29,6 +29,19 @@ this module stays importable without Qt.
   mouse-move, and the listener repaints both panels.
 - **`pump_source` must run on the main thread.** Ingesting rebuilds meshes and
   renders; everything a worker does stops at the queue it drains.
+- **A *feed* produces observations; a *view* is a pill.** `source_factories`
+  registers feeds, `combined_sources` names views that draw several at once.
+  Every feed runs from startup and every view keeps its own `TrackStore`, so
+  switching just swaps which store drives the scene — instant, trails already at
+  the right elapsed time. Only the active store touches the scene; the rest are
+  drained and pruned as bookkeeping.
+- **Each reader is drained once per pump and its batch shared** between the views
+  that want it. Draining per view would have two views racing for one queue, and
+  each would come away with about half the reports.
+- **Timestamps are passed through untouched.** Every source stamps epoch
+  milliseconds (`data/README.md` → *Time*), so a combined view is a plain
+  concatenation and one `drop_stale` covers the lot. Reconciling clocks is the
+  source's job, done before the report is handed over.
 - **Order matters in `set_focus`**: the camera flight is planned before the
   follow lock is set, because following snaps the camera onto the aircraft and a
   flight planned from there has nowhere to go.

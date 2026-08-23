@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -39,6 +39,7 @@ class AppState:
         track_store: TrackStore | None = None,
         render: Callable[[], None] | None = None,
         source_factories: Mapping[str, Callable[[], TrackSource]] | None = None,
+        combined_sources: Mapping[str, Sequence[str]] | None = None,
         reader_factory: Callable[[TrackSource], TrackReader] | None = None,
     ):
         self._scene = scene
@@ -46,17 +47,37 @@ class AppState:
         self._render = render if render is not None else (lambda: None)
         self._listeners: list[Callable[[AppState], None]] = []
 
-        # Factories rather than instances: selecting a source starts it fresh,
-        # so a replay rewinds and a synthetic fleet reseeds instead of resuming
-        # wherever it was left. Insertion order is the order the UI offers them.
+        # Factories rather than instances, so this owns the source's lifetime and
+        # nothing outside can hold a second handle to a running feed. Insertion
+        # order is the order the UI offers them.
         self._source_factories: dict[str, Callable[[], TrackSource]] = dict(source_factories or {})
         # How a chosen source is read. Direct by default, which is deterministic
         # and needs no event loop; the application swaps in a threaded reader.
         self._reader_factory = reader_factory if reader_factory is not None else DirectReader
-        self._reader: TrackReader | None = None
+        # A FEED is something that produces observations; a VIEW is something the
+        # switch offers. Most views are one feed, but a combined view draws
+        # several - and draws them from the same readers, so it shows the very
+        # same aircraft in the very same places as the single-feed views it
+        # combines, rather than a second copy free to drift.
+        self._view_feeds: dict[str, tuple[str, ...]] = {
+            name: (name,) for name in self._source_factories
+        }
+        for view_name, feed_names in (combined_sources or {}).items():
+            unknown = [name for name in feed_names if name not in self._source_factories]
+            if unknown:
+                raise KeyError(f"{view_name} draws unknown sources: {', '.join(unknown)}")
+            self._view_feeds[view_name] = tuple(feed_names)
+
+        # Every feed runs from construction; every view keeps its own store. See
+        # `pump_source` for why they all run rather than only the shown one, and
+        # `set_source` for why the stores are separate rather than one shared one.
+        self._readers: dict[str, TrackReader] = {}
+        self._stores: dict[str, TrackStore] = {}
         self.active_source_name: str | None = None
 
-        self.tracks = track_store if track_store is not None else TrackStore()
+        # Used only when there are no sources at all, which is how most tests and
+        # a headless replay drive this - they call `ingest_observations` directly.
+        self._sourceless_store = track_store if track_store is not None else TrackStore()
         self.camera_mode = CameraMode.GLOBAL
         self.focus_icao: str | None = None
         # Which aircraft the cursor is over. Separate from the focus: hovering
@@ -68,8 +89,22 @@ class AppState:
         self.traffic_visible = True
         self.trails_visible = True
 
-        if self._source_factories:
-            self.set_source(next(iter(self._source_factories)))
+        for name, build_source in self._source_factories.items():
+            self._start_feed(name, build_source)
+        for name in self._view_feeds:
+            self._stores[name] = TrackStore()
+        if self._view_feeds:
+            self.set_source(next(iter(self._view_feeds)))
+
+    def _start_feed(self, name: str, build_source: Callable[[], TrackSource]) -> None:
+        """Build a source and its reader, and set the reader going."""
+        reader = self._reader_factory(build_source())
+        # Only a threaded reader has a thread to start; a direct one polls when
+        # drained, which is what makes it deterministic in a test.
+        start = getattr(reader, "start", None)
+        if start is not None:
+            start()
+        self._readers[name] = reader
 
     # -- notification ---------------------------------------------------------
 
@@ -333,65 +368,100 @@ class AppState:
     # -- sources --------------------------------------------------------------
 
     @property
+    def tracks(self) -> TrackStore:
+        """The aircraft of whichever source is being shown."""
+        if self.active_source_name is None:
+            return self._sourceless_store
+        return self._stores[self.active_source_name]
+
+    @property
     def available_source_names(self) -> list[str]:
-        """Selectable sources, in the order they should be offered."""
-        return list(self._source_factories)
+        """Selectable views, in the order they should be offered.
+
+        Single-feed views first, in the order their sources were registered, then
+        the combined ones - so a merge reads as built from the pills before it.
+        """
+        return list(self._view_feeds)
 
     def set_source(self, name: str) -> None:
-        """Switch the feed, discarding everything the previous one produced.
+        """Switch which view is on screen. Instant - nothing is started or reloaded.
 
-        Tracks are cleared rather than merged: two feeds are two pictures of the
-        world, and blending a replay's history into live traffic would produce
-        aircraft that never existed. The focus goes with them, since the focused
-        aircraft is unlikely to appear in the new feed.
+        A STORE PER VIEW, NOT ONE SHARED STORE
+            Each view has to be able to say something different about the world,
+            and a single-feed view saying "these are the aircraft this feed sees"
+            is the whole point of having the pill. A combined view is a
+            deliberate third answer, not the absence of a choice, which is why it
+            gets its own store rather than the others losing theirs.
+
+        Every store keeps filling whichever is shown, so switching lands on a
+        picture already at the same elapsed time as the one left behind, trails
+        and all. What is dropped is the focus and the hover: they name an
+        aircraft in the picture being left, which need not appear in the one
+        arriving.
         """
-        if name not in self._source_factories:
+        if name not in self._view_feeds:
             raise KeyError(f"no source named {name}")
         if name == self.active_source_name:
             return
 
-        # Stop the old reader before starting the new one, or a worker thread
-        # outlives the source it was reading and keeps queueing into nothing.
-        self._stop_reader()
-        self._reader = self._reader_factory(self._source_factories[name]())
-        start = getattr(self._reader, "start", None)
-        if start is not None:
-            start()
         self.active_source_name = name
-        self.tracks = TrackStore()
-        self.focus_icao = None
+        self.clear_focus()
+        self.clear_hover()
         self._refresh_track_visuals()
         self._notify()
 
     def pump_source(self) -> list[TrackObservation]:
-        """Take whatever the reader has ready and ingest it.
+        """Drain every feed into every view that draws it, and redraw the shown one.
 
         MUST BE CALLED ON THE MAIN THREAD. Ingesting rebuilds meshes and renders,
         and rendering off the thread owning the GL context is a hard crash rather
         than an exception. Everything a worker thread does stops at the queue
         this drains.
+
+        WHY EVERY FEED AND NOT JUST THE ACTIVE VIEW'S
+            A feed that only ran while selected would arrive empty on every
+            switch: no trail, and a replay rewound to its first frame. Keeping
+            them all running is what makes switching instant and leaves the
+            history honest about how long ago each report actually came in.
+            Only the shown store touches the scene; the rest are bookkeeping.
+
+        Each reader is drained exactly once and its batch handed to every view
+        that wants it. Draining per view instead would have two views racing for
+        the same queue, and each would get roughly half the reports.
         """
-        if self._reader is None:
-            return []
-        observations = self._reader.drain()
-        if observations:
-            self.ingest_observations(observations)
+        drained = {name: reader.drain() for name, reader in self._readers.items()}
+
+        active_observations: list[TrackObservation] = []
+        for name, feed_names in self._view_feeds.items():
+            # Just a concatenation, because every source stamps epoch
+            # milliseconds - the reports already agree about what time it is.
+            observations = [item for feed in feed_names for item in drained.get(feed, ())]
+            if not observations:
+                continue
+            self._stores[name].ingest_all(observations)
+            if name == self.active_source_name:
+                active_observations = observations
+            else:
+                # Expire off screen too, or an unwatched view hoards aircraft
+                # that left coverage minutes ago and hands them over on the
+                # next switch.
+                self._stores[name].drop_stale(max(item.point.time_ms for item in observations))
+
+        if active_observations:
+            self._refresh_track_visuals()
+            self._notify()
             # Aircraft leave coverage without announcing it. Expiring them on the
             # same tick as the data arrives keeps the picture honest without a
             # second timer, and costs nothing when nothing has gone quiet.
-            self.drop_stale_tracks(max(item.point.time_s for item in observations))
-        return observations
-
-    def _stop_reader(self) -> None:
-        """Shut down the current reader, if any."""
-        if self._reader is not None:
-            self._reader.stop()
-            self._reader = None
+            self.drop_stale_tracks(max(item.point.time_ms for item in active_observations))
+        return active_observations
 
     def shutdown(self) -> None:
-        """Stop reading. Call before the application exits, or a worker thread
-        outlives the interpreter it was polling from."""
-        self._stop_reader()
+        """Stop every reader. Call before the application exits, or worker threads
+        outlive the interpreter they were polling from."""
+        for reader in self._readers.values():
+            reader.stop()
+        self._readers.clear()
 
     # -- data -----------------------------------------------------------------
 
@@ -405,13 +475,13 @@ class AppState:
         self._refresh_track_visuals()
         self._notify()
 
-    def drop_stale_tracks(self, now_s: float, timeout_s: float = 60.0) -> list[str]:
+    def drop_stale_tracks(self, now_ms: int, timeout_s: float = 60.0) -> list[str]:
         """Remove tracks that have stopped reporting, returning their addresses.
 
         Clears the focus if the focused aircraft was one of them: an aircraft can
         leave coverage between a panel listing it and the user clicking it.
         """
-        dropped = self.tracks.drop_stale(now_s, timeout_s)
+        dropped = self.tracks.drop_stale(now_ms, timeout_s)
         if not dropped:
             return dropped
         if self.focus_icao in dropped:

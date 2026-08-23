@@ -6,13 +6,49 @@ animation wanted QML buys nothing.
 
 | Module | Contains |
 |---|---|
-| `main_window.py` | Layout, docks, keyboard, and the wiring from panel signals to commands |
+| `main_window.py` | Tabs, docks, keyboard, and the wiring from panel signals to commands |
 | `theme.py` | The palette, the one application stylesheet, `apply_base_style` |
+| `pages/data_page.py` | The DATA tab: `PANELS`, the whole grid in one tuple |
+| `pages/blank_panel.py` | `BlankPanel` — a captioned region with nothing in it yet |
 | `panels/traffic_panel.py` | Left dock: aircraft list and layer toggles |
 | `panels/telemetry_panel.py` | Right dock: view switch, source switch, telemetry |
 | `panels/side_panel.py` | Captioned-section container both docks are built from |
 | `panels/hover_card.py` | The summary that follows the cursor over the render view |
 | `panels/aircraft_list.py`, `layer_toggles.py`, `pill_switch.py`, `readout_bar.py`, `telemetry_view.py` | The individual widgets |
+
+`instruments/` is an **empty package** reserved for the QPainter dials of
+`plan.md` step 11b. Nothing imports it. Delete it if that step is not happening.
+
+## Pages
+
+Two tabs. **GLOBE** is the render view between its two readout bars; **DATA** is
+a grid of empty regions for figures that do not belong over the map. Call
+`show_page(page)` to switch; `pages` is the stack, `tab_bar` selects it.
+
+**Not a QTabWidget.** That keeps its bar inside the central area, and a
+QMainWindow's central area sits *between* the docks — so the bar would start
+right of the left dock on GLOBE and jump to the window edge on DATA, where the
+docks are hidden. The bar lives in the menu-widget slot instead, which spans the
+whole window above the dock areas, with a plain `QStackedWidget` in the centre.
+A gui test asserts the bar lands in the same place on both pages.
+
+The docks are hidden on the DATA tab. They list aircraft and toggle map layers,
+so beside another page they would be chrome for something not on screen. The
+hover card goes with them — it is a top-level window, so nothing hides it just
+because the page it belongs to stopped being visible.
+
+`DataPage` reads no state and is not notified of anything; it is a layout whose
+regions are blank. `PANELS` in `data_page.py` is the entire arrangement, so
+adding or resizing a region is one line there. `test_data_page.py` checks that
+spec headlessly — overlapping spans would silently stack widgets, a hole would
+read as a rendering fault, and a row missing from `ROW_STRETCH` would collapse.
+The gui suite then measures the real geometry, because a minimum size can undo
+what a span asked for.
+
+**Fill a region through `BlankPanel.body`**, a widget rather than a bare layout —
+content needs something to parent to, and an empty layout reports a maximum
+height of zero, so it cannot take the space its stretch factor asks for and the
+caption drifts to the middle of the box.
 
 ## The pattern every panel follows
 
@@ -50,9 +86,14 @@ which is how that stays hidden until someone runs it on a scaled screen.
 
 `theme.py` is the only place a colour is written down. Widgets declare *what they
 are* — `objectName`, or `role` properties — and the single application stylesheet
-decides how that looks. Three tests enforce it: no colour literals in any UI
-module, no `setStyleSheet` outside the theme, and the accent must equal the
-traffic symbol colour.
+decides how that looks. `test_theme.py` enforces it: no colour literal in any UI
+module, no `setStyleSheet` outside the theme, every token a colour the stylesheet
+actually uses, and the accent equal to the traffic symbol colour. The first two
+run per module, so a new widget is covered the moment it is added.
+
+**The accent is not decoration.** Amber means "this is the focused aircraft", so
+nothing else may claim it — which is why the selected tab is carried by a raised
+surface and full-strength text instead.
 
 Order is **Fusion → palette → stylesheet**. The palette covers the widgets nobody
 remembers to style; the stylesheet is decoration on a working base, never a

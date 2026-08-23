@@ -15,12 +15,26 @@ This is the original design document. It is **kept as the record of why things
 are the way they are, not as a description of the code today.** Section 1 in
 particular describes a starting point that no longer exists.
 
-- **Built:** steps 1–8, 10, 11 and 11a, plus click-to-select, camera flights and
-  the source switch, none of which were in the plan.
+- **Built:** steps 1–8, 10, 11 and 11a, plus a good deal that was never in the
+  plan: click-to-select, camera flights, the source switch, a one-degree minor
+  graticule, a hover card summarising the aircraft under the cursor, a
+  configurable redraw rate (`--fps`), every feed running in parallel with a
+  MERGED view over them, and a second **DATA** tab of blank regions.
 - **Dropped:** step 9 (glTF models — the ADS-B→attitude half of it *is* built),
   and steps 12 and 13 (haze and the atmosphere shell), after the flat sky colour
   made a dome unnecessary.
 - **Remaining:** step 11b, the QPainter instruments, which was always optional.
+  `globe_vis/ui/instruments/` is the empty package reserved for it, and the DATA
+  tab is the obvious place to put them.
+
+Two conventions settled after this document was written, both of which contradict
+nothing here but are not mentioned either:
+
+- **Timestamps are integer milliseconds since the Unix epoch** (`time_ms`), and
+  every source converts to that scale before handing a report over. Durations
+  stay SI seconds (`_s`). See `globe_vis/data/README.md` → *Time*.
+- **Packaging is `setup.py` + `setup.cfg`**, not `pyproject.toml`; the pytest
+  configuration lives in the latter.
 
 Where the code deliberately departs from the plan, the section here carries a
 `CORRECTED` or `CHANGED` block saying so — §4.1 on sharing a vtkCamera, §4.2 on

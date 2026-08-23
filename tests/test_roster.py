@@ -11,7 +11,7 @@ def store_with(*aircraft: tuple[str, str, str], altitude_m: float = 10_000.0) ->
         store.ingest(TrackObservation(
             icao_address=icao_address,
             point=TrackPoint(
-                time_s=0.0, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=altitude_m
+                time_ms=0.0, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=altitude_m
             ),
             callsign=callsign,
             aircraft_type_icao=type_icao,
@@ -63,7 +63,7 @@ def test_the_order_does_not_change_as_aircraft_move():
 
     store.ingest(TrackObservation(
         icao_address="AAA111",
-        point=TrackPoint(time_s=1.0, latitude_deg=0.0, longitude_deg=0.0, altitude_m=1_000.0),
+        point=TrackPoint(time_ms=1.0, latitude_deg=0.0, longitude_deg=0.0, altitude_m=1_000.0),
         callsign="BAW123",
     ))
     assert [row.icao_address for row in roster_rows(store)] == before

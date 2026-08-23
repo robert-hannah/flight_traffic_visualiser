@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import itertools
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Iterator
 
 import numpy as np
 import pytest
@@ -32,6 +34,9 @@ class FakeScene:
     traffic: FakeLayer = field(default_factory=FakeLayer)
     trails: FakeLayer = field(default_factory=FakeLayer)
     last_icao_addresses: list[str] = field(default_factory=list)
+    #: Addresses passed to every `set_tracks` call, so a test can tell how often
+    #: the scene was rebuilt and with which source's aircraft.
+    track_stores: list[list[str]] = field(default_factory=list)
     last_focus_icao: str | None = None
     hidden_icao_address: str | None = None
     inside_atmosphere: bool = False
@@ -44,6 +49,7 @@ class FakeScene:
 
     def set_tracks(self, tracks, focus_icao: str | None = None) -> None:
         self.last_icao_addresses = [track.icao_address for track in tracks]
+        self.track_stores.append(self.last_icao_addresses)
         self.last_focus_icao = focus_icao
 
     def set_traffic_visible(self, visible: bool) -> None:
@@ -93,10 +99,10 @@ def app_state() -> AppState:
     )
 
 
-def observation(icao_address: str, time_s: float = 0.0) -> TrackObservation:
+def observation(icao_address: str, time_ms: float = 0.0) -> TrackObservation:
     return TrackObservation(
         icao_address=icao_address,
-        point=TrackPoint(time_s=time_s, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0),
+        point=TrackPoint(time_ms=time_ms, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0),
         callsign="BAW123",
         aircraft_type_icao="A320",
     )
@@ -237,7 +243,7 @@ def test_an_aircraft_that_ages_out_stops_being_hovered(app_state):
     app_state._scene.picked_icao = "AAA111"
     app_state.hover_at_screen(100.0, 200.0)
 
-    assert app_state.drop_stale_tracks(now_s=10_000.0) == ["AAA111"]
+    assert app_state.drop_stale_tracks(now_ms=10_000_000) == ["AAA111"]
     assert app_state.hovered_icao is None
     assert app_state.hovered_track is None
 
@@ -324,27 +330,27 @@ def test_ingest_builds_up_tracks(app_state):
 
 def test_losing_the_focused_aircraft_clears_the_focus(app_state):
     """An aircraft can leave coverage between a panel listing it and a click."""
-    app_state.ingest_observations([observation("ABC123", 0.0), observation("DEF456", 95.0)])
+    app_state.ingest_observations([observation("ABC123", 0), observation("DEF456", 95_000)])
     app_state.set_focus("ABC123")
 
-    dropped = app_state.drop_stale_tracks(now_s=100.0, timeout_s=60.0)
+    dropped = app_state.drop_stale_tracks(now_ms=100_000, timeout_s=60.0)
     assert dropped == ["ABC123"]
     assert app_state.focus_icao is None
     assert "DEF456" in app_state.tracks
 
 
 def test_dropping_an_unfocused_aircraft_leaves_the_focus_alone(app_state):
-    app_state.ingest_observations([observation("ABC123", 0.0), observation("DEF456", 95.0)])
+    app_state.ingest_observations([observation("ABC123", 0), observation("DEF456", 95_000)])
     app_state.set_focus("DEF456")
-    app_state.drop_stale_tracks(now_s=100.0, timeout_s=60.0)
+    app_state.drop_stale_tracks(now_ms=100_000, timeout_s=60.0)
     assert app_state.focus_icao == "DEF456"
 
 
 def test_dropping_nothing_notifies_nobody(app_state):
-    app_state.ingest_observations([observation("ABC123", 95.0)])
+    app_state.ingest_observations([observation("ABC123", 95_000)])
     seen = []
     app_state.add_listener(seen.append)
-    assert app_state.drop_stale_tracks(now_s=100.0, timeout_s=60.0) == []
+    assert app_state.drop_stale_tracks(now_ms=100_000, timeout_s=60.0) == []
     assert seen == []
 
 
@@ -353,11 +359,17 @@ class FakeSource:
     """Hands back a fixed batch on every poll, and counts how often it is built."""
 
     icao_address: str
+    #: Timestamps to stamp reports with, one taken per poll. Explicit rather than
+    #: the reader's clock so a test can give two feeds incompatible clocks, which
+    #: is the situation a combined view has to survive. Counts from zero by
+    #: default, so an assertion can name the timestamp it expects.
+    time_source: Iterator[float] | None = None
     polls: int = 0
 
-    def poll(self, time_s: float) -> list[TrackObservation]:
+    def poll(self, time_ms: float) -> list[TrackObservation]:
         self.polls += 1
-        return [observation(self.icao_address, time_s)]
+        stamp_s = next(self.time_source) if self.time_source is not None else float(self.polls - 1)
+        return [observation(self.icao_address, stamp_s)]
 
 
 def two_source_state() -> tuple[AppState, dict[str, list[FakeSource]]]:
@@ -394,27 +406,163 @@ def test_polling_ingests_from_the_active_source():
     assert "AAA111" in state.tracks
 
 
-def test_switching_source_discards_the_previous_picture():
+def test_each_source_draws_only_its_own_aircraft():
     """Two feeds are two pictures of the world; blending them invents aircraft."""
+    state, _ = two_source_state()
+    state.pump_source()
+
+    state.set_source("BRAVO")
+    assert "BBB222" in state.tracks
+    assert "AAA111" not in state.tracks
+
+    state.set_source("ALPHA")
+    assert "AAA111" in state.tracks
+    assert "BBB222" not in state.tracks
+
+
+def test_switching_source_drops_the_focus():
+    """The focused aircraft names something in the picture being left behind."""
     state, _ = two_source_state()
     state.pump_source()
     state.set_focus("AAA111")
 
     state.set_source("BRAVO")
-    assert len(state.tracks) == 0
     assert state.focus_icao is None
 
-    state.pump_source()
-    assert "BBB222" in state.tracks
-    assert "AAA111" not in state.tracks
 
-
-def test_returning_to_a_source_starts_it_fresh():
-    """Factories, not instances: a replay rewinds instead of resuming."""
+def test_every_source_runs_from_construction():
+    """A feed that only ran while selected would arrive empty on every switch."""
     state, built = two_source_state()
+    assert len(built["ALPHA"]) == 1
+    assert len(built["BRAVO"]) == 1
+    assert set(state._readers) == {"ALPHA", "BRAVO"}
+
+
+def test_the_unwatched_source_keeps_collecting_while_another_is_shown():
+    """The point of the whole arrangement: switching shows a feed already at the
+    same elapsed time as the one left, trails and all - no loading, no rewind."""
+    state, _ = two_source_state()
+    for _ in range(4):
+        state.pump_source()
+
     state.set_source("BRAVO")
+    # Four reports arrived while BRAVO was off screen, and its trail has them.
+    assert len(state.tracks.get("BBB222").history) == 4
+
+
+def test_returning_to_a_source_finds_it_where_it_was_left():
+    """Sources are built once. A replay carries on rather than rewinding."""
+    state, built = two_source_state()
+    state.pump_source()
+    state.set_source("BRAVO")
+    state.pump_source()
     state.set_source("ALPHA")
-    assert len(built["ALPHA"]) == 2
+
+    assert len(built["ALPHA"]) == 1
+    # One report from before the switch, one from during it.
+    assert len(state.tracks.get("AAA111").history) == 2
+
+
+def test_an_unwatched_source_does_not_touch_the_scene():
+    """Only the shown store draws. Background ingest is bookkeeping."""
+    state, _ = two_source_state()
+    state.pump_source()
+    scene = state._scene
+    drawn_before = len(scene.track_stores)
+
+    state.pump_source()
+    # One more set_tracks for ALPHA's batch, and nothing at all for BRAVO's.
+    assert len(scene.track_stores) == drawn_before + 1
+    assert "BBB222" not in scene.track_stores[-1]
+
+
+def merged_state() -> AppState:
+    """Two feeds plus a pill that draws both."""
+    return AppState(
+        scene=FakeScene(),
+        camera_controller=FakeCameraController(),
+        source_factories={
+            "ALPHA": lambda: FakeSource("AAA111"),
+            "BRAVO": lambda: FakeSource("BBB222"),
+        },
+        combined_sources={"BOTH": ("ALPHA", "BRAVO")},
+    )
+
+
+def test_a_combined_view_is_offered_after_the_feeds_it_combines():
+    """It reads as built from the pills before it."""
+    state = merged_state()
+    assert state.available_source_names == ["ALPHA", "BRAVO", "BOTH"]
+    assert state.active_source_name == "ALPHA"
+
+
+def test_a_combined_view_shows_every_feed_at_once():
+    state = merged_state()
+    state.pump_source()
+    state.set_source("BOTH")
+    assert set(track.icao_address for track in state.tracks) == {"AAA111", "BBB222"}
+
+
+def test_a_combined_view_draws_no_extra_sources():
+    """It fans out from the same readers, so it shows the very same aircraft in
+    the very same places as the single-feed views - not a second copy adrift."""
+    state = merged_state()
+    assert set(state._readers) == {"ALPHA", "BRAVO"}
+    assert set(state._stores) == {"ALPHA", "BRAVO", "BOTH"}
+
+
+def test_a_feed_is_drained_once_and_shared_between_the_views_that_want_it():
+    """Draining per view would have two views racing for one queue, and each
+    would come away with roughly half the reports."""
+    state = merged_state()
+    for _ in range(3):
+        state.pump_source()
+
+    # Every report reached both the single-feed view and the combined one.
+    assert len(state._stores["ALPHA"].get("AAA111").history) == 3
+    assert len(state._stores["BOTH"].get("AAA111").history) == 3
+
+
+def test_a_combined_view_needs_no_clock_reconciling():
+    """Every source stamps epoch milliseconds, so a merged store can expire its
+    feeds with one sweep. Nothing in the command layer shifts a timestamp."""
+    now_ms = 1_700_000_000_000
+    state = AppState(
+        scene=FakeScene(),
+        camera_controller=FakeCameraController(),
+        source_factories={
+            "ALPHA": lambda: FakeSource("AAA111", time_source=itertools.count(now_ms, 1000)),
+            "BRAVO": lambda: FakeSource("BBB222", time_source=itertools.count(now_ms, 1000)),
+        },
+        combined_sources={"BOTH": ("ALPHA", "BRAVO")},
+    )
+    state.set_source("BOTH")
+    for _ in range(3):
+        state.pump_source()
+
+    # Both survive the sweep, both keep their full history, and the timestamps
+    # arrive exactly as the sources stamped them.
+    assert len(state.tracks) == 2
+    assert len(state.tracks.get("AAA111").history) == 3
+    assert state.tracks.get("AAA111").history[0].time_ms == now_ms
+
+
+def test_the_command_layer_passes_timestamps_through_untouched():
+    """Reconciling clocks is the source's job, done before the report is handed
+    over - nothing downstream re-stamps anything."""
+    state = merged_state()
+    state.pump_source()
+    assert state._stores["ALPHA"].get("AAA111").history[0].time_ms == 0
+
+
+def test_a_combined_view_naming_an_unknown_feed_raises():
+    with pytest.raises(KeyError):
+        AppState(
+            scene=FakeScene(),
+            camera_controller=FakeCameraController(),
+            source_factories={"ALPHA": lambda: FakeSource("AAA111")},
+            combined_sources={"BOTH": ("ALPHA", "NOPE")},
+        )
 
 
 def test_selecting_the_active_source_again_does_nothing():
@@ -446,7 +594,7 @@ def test_a_quiet_poll_notifies_nobody():
     state = AppState(
         scene=FakeScene(),
         camera_controller=FakeCameraController(),
-        source_factories={"QUIET": lambda: SimpleNamespace(poll=lambda time_s: [])},
+        source_factories={"QUIET": lambda: SimpleNamespace(poll=lambda time_ms: [])},
     )
     seen = []
     state.add_listener(seen.append)
@@ -508,8 +656,8 @@ def test_the_frame_is_rebased_on_focus_change_and_nothing_else():
     state, layers = focused_state()
     state.ingest_observations([observation("ABC123", 0.0)])
     state.set_focus("ABC123")
-    for time_s in range(1, 6):
-        state.ingest_observations([observation("ABC123", float(time_s))])
+    for time_ms in range(1, 6):
+        state.ingest_observations([observation("ABC123", float(time_ms))])
     assert len(layers.rebases) == 1
 
     state.ingest_observations([observation("DEF456", 6.0)])

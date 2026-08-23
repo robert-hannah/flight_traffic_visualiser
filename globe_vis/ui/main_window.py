@@ -4,11 +4,20 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import QDockWidget, QMainWindow, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QDockWidget,
+    QHBoxLayout,
+    QMainWindow,
+    QStackedWidget,
+    QTabBar,
+    QVBoxLayout,
+    QWidget,
+)
 from pyvistaqt import QtInteractor
 
 from globe_vis.app.telemetry import hover_summary_rows, hover_title
 from globe_vis.cameras.state import CameraMode
+from globe_vis.ui.pages.data_page import DataPage
 from globe_vis.ui.panels.hover_card import HoverCard
 from globe_vis.ui.panels.readout_bar import EMPTY_SLOT_TEXT, ReadoutBar
 from globe_vis.ui.panels.telemetry_panel import TelemetryPanel
@@ -20,6 +29,13 @@ if TYPE_CHECKING:
 DEFAULT_WINDOW_SIZE_PX = (1600, 950)
 DOCK_WIDTH_PX = 260
 
+GLOBE_TAB_CAPTION = "GLOBE"
+DATA_TAB_CAPTION = "DATA"
+
+# Indent of the tab bar from the window's left edge, matching the margin the data
+# page's outermost regions sit at, so the two line up.
+TAB_BAR_MARGIN_PX = 10
+
 # Qt reports one notch as 120 eighths of a degree. High-resolution devices send
 # smaller values, and keeping them fractional is what makes trackpad zoom smooth.
 WHEEL_EIGHTHS_PER_NOTCH = 120.0
@@ -30,8 +46,11 @@ WHEEL_PIXELS_PER_NOTCH = 50.0
 
 
 class MainWindow(QMainWindow):
-    """The application shell: render view centre, docks either side, readout
-    bars above and below.
+    """The application shell: a tabbed centre, docks either side.
+
+    Two pages. GLOBE is the render view with a readout bar above and below; DATA
+    is a grid of regions for figures that do not belong over the map. The docks
+    describe the globe, so they come and go with its tab.
 
     Owns no VTK state. `scene_builder` is handed the interactor once it exists
     and returns whatever must stay alive - actors, the camera controller - which
@@ -56,30 +75,76 @@ class MainWindow(QMainWindow):
         # repositioned on a data update as well as on a mouse move.
         self._cursor_global: QPoint | None = None
 
+        # Before the tabs, whose change signal reads it. Nothing is in it yet on
+        # the first emission, which is correct - there are no docks to hide.
+        self._docks: list[QDockWidget] = []
+
         self._build_central_widget(scene_builder)
         self._build_docks()
         self._wire_actions()
 
     def _build_central_widget(self, scene_builder: Callable[[QtInteractor], Any]) -> None:
+        """Tab bar across the top of the window, with the pages stacked below it.
+
+        NOT A QTabWidget. That keeps its bar inside the central area, and the
+        central area sits *between* the docks - so the bar would start right of
+        the left dock on the globe page and jump to the window edge on the data
+        page, where the docks are hidden. The bar goes in the menu widget slot
+        instead, which spans the whole window above the dock areas, and stays put.
+        """
+        self.tab_bar = QTabBar(self)
+        self.tab_bar.setObjectName("MainTabs")
+        # The base is the hairline a QTabWidget's pane would supply; the header
+        # below draws its own, full width.
+        self.tab_bar.setDrawBase(False)
+
+        header = QWidget(self)
+        header.setObjectName("TabHeader")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(TAB_BAR_MARGIN_PX, 4, 0, 0)
+        header_layout.setSpacing(0)
+        header_layout.addWidget(self.tab_bar)
+        header_layout.addStretch(1)
+        self.setMenuWidget(header)
+
+        self.pages = QStackedWidget(self)
+        self.setCentralWidget(self.pages)
+
+        self.globe_page = self._build_globe_page(scene_builder)
+        self._add_page(GLOBE_TAB_CAPTION, self.globe_page)
+        self.data_page = DataPage(self)
+        self._add_page(DATA_TAB_CAPTION, self.data_page)
+
+        self.tab_bar.currentChanged.connect(self._on_tab_changed)
+
+    def _add_page(self, caption: str, page: QWidget) -> None:
+        """Add a page and the tab that selects it, keeping the two indexes aligned."""
+        self.pages.addWidget(page)
+        self.tab_bar.addTab(caption)
+
+    def show_page(self, page: QWidget) -> None:
+        """Bring a page to the front, as clicking its tab would."""
+        self.tab_bar.setCurrentIndex(self.pages.indexOf(page))
+
+    def _build_globe_page(self, scene_builder: Callable[[QtInteractor], Any]) -> QWidget:
         """Stack the readout bars and the render view.
 
         The bars are layout children rather than dock widgets: they are fixed
         furniture, and this way they span exactly the width of the render view
         instead of the whole window.
         """
-        central = QWidget(self)
-        layout = QVBoxLayout(central)
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        self.top_bar = ReadoutBar(central)
-        self.interactor = QtInteractor(central)
-        self.bottom_bar = ReadoutBar(central)
+        self.top_bar = ReadoutBar(page)
+        self.interactor = QtInteractor(page)
+        self.bottom_bar = ReadoutBar(page)
 
         layout.addWidget(self.top_bar)
         layout.addWidget(self.interactor, 1)
         layout.addWidget(self.bottom_bar)
-        self.setCentralWidget(central)
 
         # Intercepted before QVTKRenderWindowInteractor sees the event: its own
         # handler accumulates the delta and drops the remainder once it crosses a
@@ -87,12 +152,29 @@ class MainWindow(QMainWindow):
         self.interactor.installEventFilter(self)
 
         # Floats over the render view rather than living in the layout, so it can
-        # follow the cursor. Hidden until something is hovered.
+        # follow the cursor. Hidden until something is hovered. Parented to the
+        # window, not the page, because it is a top-level tool window either way.
         self.hover_card = HoverCard(self)
 
         # Built last: the controller takes over the interactor's mouse events and
         # needs the interactor to exist first.
         self.scene = scene_builder(self.interactor)
+        return page
+
+    def _on_tab_changed(self, index: int) -> None:
+        """Raise the selected page, and show the docks only alongside the globe.
+
+        The docks list aircraft and toggle map layers, so on the data page they
+        would be chrome for something not on screen. The hover card has to go
+        too: it is a top-level window, so nothing hides it just because the view
+        it belongs to stopped being visible.
+        """
+        self.pages.setCurrentIndex(index)
+        showing_globe = self.pages.widget(index) is self.globe_page
+        for dock in self._docks:
+            dock.setVisible(showing_globe)
+        if not showing_globe:
+            self._end_hover()
 
     def _build_docks(self) -> None:
         """Put a panel in each dock. Each panel owns its own contents, so this
@@ -112,6 +194,7 @@ class MainWindow(QMainWindow):
         dock.setWidget(content)
         dock.setMinimumWidth(DOCK_WIDTH_PX)
         self.addDockWidget(area, dock)
+        self._docks.append(dock)
 
     def _wire_actions(self) -> None:
         """Keyboard at window level, so keys work whichever pane has focus.

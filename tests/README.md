@@ -9,6 +9,12 @@ GUI tests are **deselected by default**. `QtInteractor` segfaults under the
 offscreen Qt platform (exit 139, not an exception), so they need a real GL
 surface and are opt-in via the `gui` marker.
 
+Configuration is `[tool:pytest]` in **`setup.cfg`** — including the marker, the
+default deselection and `pythonpath = .`, which is what lets tests import
+`globe_vis` with nothing installed. It is not in `setup.py`; pytest never reads
+that file. `pytest` prints the file it used as `configfile:` in its header if
+you ever need to check.
+
 ## What lives where
 
 | Area | Files |
@@ -18,7 +24,8 @@ surface and are opt-in via the `gui` marker.
 | Cameras | `test_camera_state`, `test_camera_modes`, `test_derive`, `test_flight` |
 | Scene | `test_traffic_and_trails`, `test_graticule_fade`, `test_aircraft` |
 | App | `test_app_state`, `test_telemetry`, `test_roster` |
-| Shell | `test_ui_shell` (all `gui`), `test_theme` |
+| Shell | `test_ui_shell` (all `gui`), `test_theme`, `test_data_page` |
+| Composition | `test_composition` — `main.py`'s own helpers: `--fps`, the MERGED pill |
 
 ## Conventions
 

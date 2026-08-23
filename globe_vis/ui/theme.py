@@ -97,6 +97,40 @@ def _stylesheet() -> str:
     }}
     QLabel[role="body"] {{ color: {TEXT}; font-size: {DATA_FONT_SIZE_PX}px; }}
 
+    /* The page tabs. No accent on the selected one: the accent means "this is
+       the focused aircraft", and a tab is not an aircraft. Raised surface and
+       full-strength text carry the selection instead.
+
+       The strip runs the full width of the window, above the docks, so the tabs
+       hold the same place whichever page is showing and whether or not the docks
+       are there. */
+    QWidget#TabHeader {{
+        background-color: {BACKGROUND};
+        border-bottom: 1px solid {BORDER};
+    }}
+    QTabBar::tab {{
+        background-color: {SURFACE};
+        border: 1px solid {BORDER};
+        border-bottom: none;
+        border-top-left-radius: 3px;
+        border-top-right-radius: 3px;
+        margin-right: 2px;
+        padding: 5px 14px;
+        color: {TEXT_DIM};
+        font-family: {MONO_FAMILY};
+        font-size: {CAPTION_FONT_SIZE_PX}px;
+        letter-spacing: 2px;
+    }}
+    QTabBar::tab:hover {{ color: {TEXT}; }}
+    QTabBar::tab:selected {{ background-color: {SURFACE_RAISED}; color: {TEXT}; }}
+
+    /* Regions on the data page, empty until they have something to show. */
+    QFrame#BlankPanel {{
+        background-color: {SURFACE};
+        border: 1px solid {BORDER};
+        border-radius: 3px;
+    }}
+
     /* The narrow strips above and below the render view. */
     QWidget#ReadoutBar {{
         background-color: {SURFACE};

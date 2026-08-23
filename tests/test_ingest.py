@@ -13,10 +13,10 @@ from globe_vis.data.track import TrackObservation, TrackPoint
 DEADLINE_S = 5.0
 
 
-def observation(icao_address: str, time_s: float = 0.0) -> TrackObservation:
+def observation(icao_address: str, time_ms: float = 0.0) -> TrackObservation:
     return TrackObservation(
         icao_address=icao_address,
-        point=TrackPoint(time_s=time_s, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0),
+        point=TrackPoint(time_ms=time_ms, latitude_deg=51.5, longitude_deg=-0.12, altitude_m=10_000.0),
     )
 
 
@@ -27,16 +27,16 @@ class CountingSource:
         self.polls = 0
         self.polling_threads: set[str] = set()
 
-    def poll(self, time_s: float) -> list[TrackObservation]:
+    def poll(self, time_ms: float) -> list[TrackObservation]:
         self.polls += 1
         self.polling_threads.add(threading.current_thread().name)
-        return [observation("ABC123", time_s)]
+        return [observation("ABC123", time_ms)]
 
 
 class SilentSource:
     """Never has anything to report."""
 
-    def poll(self, time_s: float) -> list[TrackObservation]:
+    def poll(self, time_ms: float) -> list[TrackObservation]:
         return []
 
 
@@ -46,7 +46,7 @@ class BrokenSource:
     def __init__(self):
         self.polls = 0
 
-    def poll(self, time_s: float) -> list[TrackObservation]:
+    def poll(self, time_ms: float) -> list[TrackObservation]:
         self.polls += 1
         raise ConnectionResetError("feed dropped")
 
@@ -66,17 +66,17 @@ def wait_until(predicate, deadline_s: float = DEADLINE_S) -> bool:
 def test_the_direct_reader_polls_on_the_calling_thread():
     """Deterministic by construction, which is why the tests use it."""
     source = CountingSource()
-    reader = DirectReader(source, clock=lambda: 1.0)
+    reader = DirectReader(source, clock=lambda: 1)
     assert len(reader.drain()) == 1
     assert source.polls == 1
     assert source.polling_threads == {threading.current_thread().name}
 
 
 def test_the_direct_reader_uses_the_clock_it_was_given():
-    times = iter([10.0, 11.0])
-    reader = DirectReader(CountingSource(), clock=lambda: next(times))
-    assert reader.drain()[0].point.time_s == 10.0
-    assert reader.drain()[0].point.time_s == 11.0
+    times_ms = iter([10, 11])
+    reader = DirectReader(CountingSource(), clock=lambda: next(times_ms))
+    assert reader.drain()[0].point.time_ms == 10
+    assert reader.drain()[0].point.time_ms == 11
 
 
 def test_both_readers_satisfy_the_protocol():
@@ -126,7 +126,7 @@ def test_batches_arrive_oldest_first():
     try:
         assert wait_until(lambda: len(reader._queue) >= 3)
         reader.stop()
-        times = [item.point.time_s for item in reader.drain()]
+        times = [item.point.time_ms for item in reader.drain()]
         assert times == sorted(times)
     finally:
         reader.stop()

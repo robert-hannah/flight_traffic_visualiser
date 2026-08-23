@@ -85,37 +85,38 @@ def test_synthetic_source_satisfies_the_protocol():
 
 def test_synthetic_source_reports_the_whole_fleet_on_first_poll():
     source = SyntheticTrackSource.random_fleet(aircraft_count=7, seed=3)
-    observations = source.poll(0.0)
+    observations = source.poll(0)
     assert len(observations) == 7
     assert len({observation.icao_address for observation in observations}) == 7
 
 
 def test_synthetic_source_holds_its_report_interval():
+    """A one-second interval against a clock counting milliseconds."""
     source = SyntheticTrackSource.random_fleet(aircraft_count=3, report_interval_s=1.0)
-    source.poll(0.0)
-    assert source.poll(0.5) == []
-    assert len(source.poll(1.2)) == 3
+    source.poll(0)
+    assert source.poll(500) == []
+    assert len(source.poll(1200)) == 3
 
 
 def test_synthetic_source_is_deterministic_for_a_seed():
     first = SyntheticTrackSource.random_fleet(aircraft_count=5, seed=42)
     second = SyntheticTrackSource.random_fleet(aircraft_count=5, seed=42)
-    for time_s in (0.0, 1.0, 2.0):
-        assert first.poll(time_s) == second.poll(time_s)
+    for time_ms in (0, 1000, 2000):
+        assert first.poll(time_ms) == second.poll(time_ms)
 
 
 def test_synthetic_traffic_feeds_the_store():
     source = SyntheticTrackSource.random_fleet(aircraft_count=4, seed=1)
     store = TrackStore()
-    for time_s in range(5):
-        store.ingest_all(source.poll(float(time_s)))
+    for time_ms in range(0, 5000, 1000):
+        store.ingest_all(source.poll(time_ms))
     assert len(store) == 4
     assert all(len(track.history) == 5 for track in store)
 
 
 def test_replay_round_trips_a_recording(tmp_path):
     source = SyntheticTrackSource.random_fleet(aircraft_count=3, seed=7)
-    recorded = [observation for time_s in range(4) for observation in source.poll(float(time_s))]
+    recorded = [item for time_ms in range(0, 4000, 1000) for item in source.poll(time_ms)]
     path = tmp_path / "traffic.jsonl"
     write_jsonl(path, recorded)
 
@@ -123,36 +124,48 @@ def test_replay_round_trips_a_recording(tmp_path):
     assert len(replay) == len(recorded)
     assert replay.duration_s == pytest.approx(3.0)
 
-    replayed = [observation for time_s in range(4) for observation in replay.poll(float(time_s))]
+    # Polled on the same clock the recording was written against, so the
+    # re-stamp is the identity and the round trip is exact.
+    replayed = [item for time_ms in range(0, 4000, 1000) for item in replay.poll(time_ms)]
     assert replayed == recorded
 
 
 def test_replay_releases_reports_in_recorded_time_not_all_at_once(tmp_path):
     """Anchored to the first poll, so a file recorded yesterday plays from now."""
     source = SyntheticTrackSource.random_fleet(aircraft_count=2, seed=2)
-    recorded = [observation for time_s in range(3) for observation in source.poll(float(time_s))]
+    recorded = [item for time_ms in range(0, 3000, 1000) for item in source.poll(time_ms)]
     path = tmp_path / "timed.jsonl"
     write_jsonl(path, recorded)
 
-    # Poll clock starts at 1000 s while the recording starts at 0 s.
+    # Poll clock starts at 1_000_000 ms while the recording starts at 0.
     replay = ReplayTrackSource(path)
-    assert len(replay.poll(1000.0)) == 2
-    assert replay.poll(1000.5) == []
-    assert len(replay.poll(1001.0)) == 2
+    assert len(replay.poll(1_000_000)) == 2
+    assert replay.poll(1_000_500) == []
+    assert len(replay.poll(1_001_000)) == 2
 
 
 def test_replay_can_loop(tmp_path):
     source = SyntheticTrackSource.random_fleet(aircraft_count=1, seed=5)
-    recorded = [observation for time_s in range(3) for observation in source.poll(float(time_s))]
+    recorded = [item for time_ms in range(0, 3000, 1000) for item in source.poll(time_ms)]
     path = tmp_path / "loop.jsonl"
     write_jsonl(path, recorded)
 
     replay = ReplayTrackSource(path, loop=True)
-    for time_s in range(3):
-        replay.poll(float(time_s))
+    for time_ms in range(0, 3000, 1000):
+        replay.poll(time_ms)
+
     # Past the end, playback restarts from the first report rather than going quiet.
-    after_wrap = replay.poll(3.0)
-    assert after_wrap and after_wrap[0] == recorded[0]
+    after_wrap = replay.poll(3000)
+    assert after_wrap
+    first = after_wrap[0]
+    assert first.icao_address == recorded[0].icao_address
+    assert first.point.latitude_deg == recorded[0].point.latitude_deg
+    # Re-stamped onto the moment the previous pass ended, rather than handed back
+    # at its recorded timestamp - that would present the aircraft as a recording's
+    # length stale and the sweep would delete it just as it came round again.
+    assert first.point.time_ms >= recorded[-1].point.time_ms
+    # And the pass keeps advancing from there.
+    assert after_wrap[-1].point.time_ms > first.point.time_ms
 
 
 def test_replay_of_an_empty_file_is_quiet(tmp_path):

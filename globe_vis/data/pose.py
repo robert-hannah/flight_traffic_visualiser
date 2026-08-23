@@ -36,13 +36,27 @@ def wrap_to_pi(angle_rad: float) -> float:
 def pose_from_track(previous: TrackPoint | None, current: TrackPoint) -> AircraftPose:
     """Estimate attitude from ADS-B, which reports none of it directly.
 
-    heading  <- ground track, ignoring crab
-    pitch    <- asin(vertical_rate / speed)
-    roll     <- coordinated-turn relation tan(roll) = turn_rate * speed / g
+    Everything an airframe's orientation is built from comes from three reported
+    numbers - `ground_track_deg`, `ground_speed_mps`, `vertical_rate_mps`:
 
-    All three are approximations, and all three are far better than drawing every
-    aircraft level and pointing along track. `previous` may be None on the first
-    report, in which case roll is zero because turn rate needs two samples.
+    heading  <- ground track, one report
+    pitch    <- asin(vertical_rate / ground_speed), one report
+    roll     <- coordinated turn, atan(turn_rate * speed / g), TWO reports
+
+    Roll is the odd one out: turn rate is a difference, so `previous` being None
+    on an aircraft's first report leaves it wings-level until the second.
+
+    WHERE THIS IS KNOWINGLY WRONG
+        - Heading is track. In a crosswind the nose points a few degrees off the
+          path, and ADS-B does not carry the nose direction.
+        - Pitch is really flight path angle, off ground speed rather than true
+          airspeed (the difference is wind), and takes no account of angle of
+          attack - so a cruising airliner draws exactly level where the real one
+          sits a couple of degrees nose-up.
+        - The turn is assumed coordinated: no slip, no skid.
+
+    All three errors are a few degrees, against the alternative of drawing every
+    aircraft flat and pointing along track.
     """
     heading_rad = np.radians(current.ground_track_deg)
     speed_mps = current.ground_speed_mps
@@ -50,14 +64,13 @@ def pose_from_track(previous: TrackPoint | None, current: TrackPoint) -> Aircraf
     if speed_mps < MIN_SPEED_FOR_ATTITUDE_MPS:
         return AircraftPose(heading_rad=heading_rad, pitch_rad=0.0, roll_rad=0.0)
 
-    # Ground speed stands in for true airspeed: the difference is the wind, which
-    # ADS-B does not carry.
     pitch_rad = float(np.arcsin(np.clip(current.vertical_rate_mps / speed_mps, -1.0, 1.0)))
     pitch_rad = float(np.clip(pitch_rad, -MAX_PITCH_ANGLE_RAD, MAX_PITCH_ANGLE_RAD))
 
     roll_rad = 0.0
     if previous is not None:
-        elapsed_s = current.time_s - previous.time_s
+        # Timestamps are epoch milliseconds; a turn rate is per second.
+        elapsed_s = (current.time_ms - previous.time_ms) / 1000.0
         if elapsed_s > 0.0:
             track_change_rad = wrap_to_pi(
                 np.radians(current.ground_track_deg - previous.ground_track_deg)
